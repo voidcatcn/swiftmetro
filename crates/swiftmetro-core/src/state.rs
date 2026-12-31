@@ -480,7 +480,10 @@ impl GameState {
             .map_err(|_| GameError::OutOfBounds)?;
         let surveyed_cells = self.world.surveyed_cells();
         let total_cells = self.world.len();
-        self.last_event = Some(format!("完成区域地质探测，新揭示 {revealed} 个网格"));
+        self.last_event = Some(format!(
+            "探测完成：新揭示 {revealed} 格，花费 ¥{:.0}K",
+            quote.cost / 1_000.0
+        ));
         self.revision = self.revision.wrapping_add(1);
         Ok(SurveyOutcome {
             cost: quote.cost,

@@ -569,7 +569,7 @@ function renderCandidateList(candidates: SiteCandidate[]): void {
     heading.textContent = "选择初始聚落";
   }
   if (description) {
-    description.textContent = "地形与种子已生成。点击地图上的候选标记，或从下方列表选择。";
+    description.textContent = "点击地图候选标记或下方列表。";
   }
   candidateList.replaceChildren();
   for (const [index, candidate] of candidates.entries()) {
@@ -598,7 +598,7 @@ function renderSettlementSummary(settlement: SettlementState): void {
     heading.textContent = settlement.label;
   }
   if (description) {
-    description.textContent = "初始聚落已建立。后续城市将主要由地铁可达性驱动生长。";
+    description.textContent = "城市随轨道可达性生长。";
   }
   const objectives = snapshot?.goal.objectives ?? [];
   const goalsHtml = objectives.length
@@ -611,34 +611,23 @@ function renderSettlementSummary(settlement: SettlementState): void {
             </div>`,
         )
         .join("")
-    : `<p class="hint">当前为纯沙盒，没有强制目标。</p>`;
+    : `<p class="note">纯沙盒模式。</p>`;
   const stats = snapshot?.stats;
   const metrics = stats
     ? `
-      <div class="station-metrics">
-        <div><strong>${stats.population}</strong><span>人口</span></div>
-        <div><strong>${stats.jobs}</strong><span>岗位</span></div>
-        <div><strong>${stats.buildings}</strong><span>建筑</span></div>
-      </div>
-      <div class="station-metrics">
-        <div><strong>${stats.stations}</strong><span>车站</span></div>
-        <div><strong>${stats.trackEdges}</strong><span>轨道段</span></div>
-        <div><strong>${Math.round(stats.hospitalCoverage * 100)}%</strong><span>医疗覆盖</span></div>
-      </div>
-      <div class="station-metrics">
-        <div><strong>${stats.lines}</strong><span>线路</span></div>
-        <div><strong>${stats.trains}</strong><span>列车</span></div>
-        <div><strong>${stats.completedTrips}</strong><span>完成出行</span></div>
+      <div class="summary-grid">
+        <div class="summary-item"><strong>${stats.population}</strong><span>人口</span></div>
+        <div class="summary-item"><strong>${stats.jobs}</strong><span>岗位</span></div>
+        <div class="summary-item"><strong>${stats.buildings}</strong><span>建筑</span></div>
+        <div class="summary-item"><strong>${stats.stations}</strong><span>车站</span></div>
+        <div class="summary-item"><strong>${stats.lines}</strong><span>线路</span></div>
+        <div class="summary-item"><strong>${stats.completedTrips}</strong><span>完成出行</span></div>
       </div>`
     : "";
   candidateList.innerHTML = `
-    <div class="quote-card">
-      <span>聚落坐标</span>
-      <strong>${(settlement.xM / 1000).toFixed(1)} km · ${(settlement.yM / 1000).toFixed(1)} km</strong>
-    </div>
+    <p class="note">坐标 ${(settlement.xM / 1000).toFixed(1)} km · ${(settlement.yM / 1000).toFixed(1)} km</p>
     ${metrics}
     <div class="cell-info">${goalsHtml}</div>
-    <p class="hint">选择“车站”放置站点，再选择“轨道”从站点或自由节点开始铺设。探测完成后再尝试地下或高架工程。</p>
   `;
 }
 
@@ -1009,8 +998,7 @@ function redrawOverlay(): void {
   }
 
   const waitingByStation = new Map<number, number>();
-  const pedestrianStride =
-    snapshot.passengers.length > 240 ? 3 : snapshot.passengers.length > 130 ? 2 : 1;
+  const pedestrianStride = Math.max(1, Math.ceil(snapshot.passengers.length / 64));
   for (const passenger of snapshot.passengers) {
     if (passenger.state.type === "onTrain") {
       continue;
@@ -1151,10 +1139,10 @@ function fitMap(): void {
   const mobile = window.innerWidth <= 760;
   const left = mobile ? 8 : 88;
   const right = mobile ? 8 : 332;
-  const top = mobile ? 92 : 96;
-  const bottom = mobile ? 126 : 56;
-  const availableWidth = Math.max(220, window.innerWidth - left - right);
-  const availableHeight = Math.max(220, window.innerHeight - top - bottom);
+  const top = mobile ? 126 : 96;
+  const bottom = mobile ? Math.ceil(window.innerHeight * 0.36 + 100) : 56;
+  const availableWidth = Math.max(mobile ? 160 : 220, window.innerWidth - left - right);
+  const availableHeight = Math.max(mobile ? 140 : 220, window.innerHeight - top - bottom);
   const size = snapshot.widthMeters;
   camera.zoom = 1;
   camera.baseScale = Math.min(availableWidth / size, availableHeight / size);
@@ -1290,7 +1278,6 @@ function applySettlement(siteId: number): void {
     renderInfoPanels();
     redrawOverlay();
     updateCursor();
-    showToast("初始聚落已建立：先探测地质，再建车站并铺设自由轨道");
   } catch (error) {
     showToast(errorMessage(error), "error");
   }
@@ -1353,9 +1340,7 @@ function performSurvey(): void {
     return;
   }
   try {
-    const outcome = JSON.parse(
-      game.survey_circle_json(hoverWorld.x, hoverWorld.y, surveyRadiusM),
-    ) as { cost: number; revealedCells: number };
+    game.survey_circle_json(hoverWorld.x, hoverWorld.y, surveyRadiusM);
     geologyPixels = null;
     currentQuote = null;
     if (viewMode === "geology") {
@@ -1364,9 +1349,7 @@ function performSurvey(): void {
     refreshSnapshot(true);
     updateSurveyQuoteCard();
     requestQuote(performance.now() + 1000);
-    showToast(
-      `探测完成：揭示 ${outcome.revealedCells} 个网格，花费 ${formatSurveyCost(outcome.cost)}`,
-    );
+
   } catch (error) {
     showToast(errorMessage(error), "error");
   }
@@ -1658,7 +1641,7 @@ async function renderSaveList(): Promise<void> {
     const records = await readSaves();
     saveList.replaceChildren();
     if (records.length === 0) {
-      saveList.innerHTML = `<p class="muted">还没有本地存档。完成聚落选址后，游戏会自动创建并更新存档。</p>`;
+      saveList.innerHTML = `<p class="muted">还没有本地存档。完成聚落选址后会自动创建。</p>`;
       return;
     }
     for (const record of records) {
@@ -1871,7 +1854,6 @@ async function startNewGame(): Promise<void> {
     refreshSnapshot(true);
     setTool(snapshot.settlement ? "inspect" : "settle");
     closeNewGameModal();
-    showToast(`${snapshot.mapLabel}已生成：种子 ${snapshot.seed}`);
   } catch (error) {
     showToast(errorMessage(error), "error");
   } finally {
@@ -1963,7 +1945,6 @@ function bindUi(): void {
       refreshSnapshot(true);
       renderOperationsPanel();
       redrawOverlay();
-      showToast(`线路 #${selectedLineId} 已清空`);
     } catch (error) {
       showToast(errorMessage(error), "error");
     }
@@ -1977,7 +1958,6 @@ function bindUi(): void {
       refreshSnapshot(true);
       renderOperationsPanel();
       redrawOverlay();
-      showToast(`已撤销线路 #${selectedLineId} 的末路径点`);
     } catch (error) {
       showToast(errorMessage(error), "error");
     }
@@ -2280,16 +2260,11 @@ function buildStationAtCursor(): void {
   }
   try {
     const input = currentStationInput();
-    const outcome = JSON.parse(
-      game.build_station_json(hoverWorld.x, hoverWorld.y, JSON.stringify(input)),
-    ) as { stationId: number; totalCost: number; demolitionCount: number };
+    game.build_station_json(hoverWorld.x, hoverWorld.y, JSON.stringify(input));
     currentStationQuote = null;
     refreshSnapshot(true);
     renderInfoPanels();
     redrawOverlay();
-    showToast(
-      `车站 #${outcome.stationId} 建成，花费 ${formatMoney(outcome.totalCost, false)}，征地 ${outcome.demolitionCount} 栋`,
-    );
   } catch (error) {
     showToast(errorMessage(error), "error");
   }
@@ -2426,9 +2401,6 @@ function performTrackClick(): void {
     updateNodeHeadingControl();
     updateTrackQuoteCard();
     redrawOverlay();
-    showToast(
-      `轨道段 #${outcome.edgeId} 建成：${modeLabel(outcome.resolvedMode)}，${(outcome.lengthM / 1000).toFixed(2)} km，花费 ${formatMoney(outcome.totalCost, false)}`,
-    );
   } catch (error) {
     showToast(errorMessage(error), "error");
   }
@@ -2488,7 +2460,7 @@ function renderOperationsPanel(): void {
     lineList.append(button);
   }
   if (snapshot.lines.length === 0) {
-    lineList.innerHTML = `<p class="muted">还没有线路。点击“新建线路”，然后在地图上依次点击车站或经由节点。</p>`;
+    lineList.innerHTML = `<p class="muted">还没有线路。点击“新建线路”，再在地图上添加路径点。</p>`;
   }
 
   const line = snapshot.lines.find((candidate) => candidate.id === selectedLineId);
@@ -2517,8 +2489,10 @@ function renderOperationsPanel(): void {
 
   const bad = !line.valid && line.waypoints.length >= 2;
   lineServiceQuote.classList.toggle("bad", bad);
-  if (line.error) {
-    lineServiceQuote.innerHTML = `<span>线路状态</span><strong>不可运行</strong><span>${escapeHtml(line.error)}</span>`;
+  if (line.waypoints.length < 2) {
+    lineServiceQuote.innerHTML = `<span>添加至少两个路径点后可配置列车</span>`;
+  } else if (line.error) {
+    lineServiceQuote.innerHTML = `<span>线路</span><strong>不可运行</strong><span>${escapeHtml(line.error)}</span>`;
   } else if (line.trainCount > 0 && line.trainComposition) {
     lineServiceQuote.innerHTML = `
       <span>${line.trainComposition.cars}${line.trainComposition.trainType.toUpperCase()} × ${line.trainCount} 列</span>
@@ -2526,7 +2500,7 @@ function renderOperationsPanel(): void {
       <span>线路长度 ${(line.routeLengthM / 1000).toFixed(2)} km · ${line.stopStationIds.length} 个停靠站</span>
     `;
   } else {
-    lineServiceQuote.innerHTML = `<span>线路已成形，请选择 8A / 6A / 4A / 8B / 6B / 4B 编组并购置列车</span>`;
+    lineServiceQuote.innerHTML = `<span>线路已成形，可配置列车。</span>`;
   }
 
   platformAssignmentList.replaceChildren();
@@ -2574,7 +2548,6 @@ function createNewLine(): void {
   refreshSnapshot(true);
   renderOperationsPanel();
   redrawOverlay();
-  showToast(`已创建线路 #${lineId}，请在地图上依次添加车站或经由节点`);
 }
 
 function addLineWaypointAtCursor(): void {
@@ -2599,8 +2572,6 @@ function addLineWaypointAtCursor(): void {
     redrawOverlay();
     if (!outcome.valid && outcome.error) {
       showToast(outcome.error, "error");
-    } else {
-      showToast(`线路 #${selectedLineId} 已添加路径点 ${outcome.waypointCount}`);
     }
   } catch (error) {
     showToast(errorMessage(error), "error");
@@ -2614,16 +2585,10 @@ function applyLineService(): void {
   const count = Math.max(0, Math.min(30, Math.round(Number(lineTrainCountInput.value) || 0)));
   lineTrainCountInput.value = String(count);
   try {
-    const plan = JSON.parse(
-      game.set_line_service_json(selectedLineId, lineCompositionSelect.value, count),
-    ) as { trainCount: number; costDelta: number };
+    game.set_line_service_json(selectedLineId, lineCompositionSelect.value, count);
     refreshSnapshot(true);
     renderOperationsPanel();
     redrawOverlay();
-    const direction = plan.costDelta >= 0 ? "支出" : "回笼";
-    showToast(
-      `线路 #${selectedLineId} 现有 ${plan.trainCount} 列车，资金${direction} ${formatMoney(Math.abs(plan.costDelta), false)}`,
-    );
   } catch (error) {
     showToast(errorMessage(error), "error");
   }

@@ -143,7 +143,7 @@ test("builds a station, surveys geology, and draws a curved track", async ({ pag
 
   await page.locator('.tool[data-tool="pan"]').click();
   await expect(page.locator("#settlement-panel")).toBeVisible();
-  await expect(page.locator("#candidate-list")).toContainText("1轨道段");
+  await expect(page.locator("#candidate-list")).toContainText("1车站");
   await page.screenshot({ path: "test-results/stage2-construction.png", fullPage: true });
   expect(errors).toEqual([]);
 });
