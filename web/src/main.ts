@@ -8,12 +8,80 @@ import { Application, Container, Graphics, Sprite, Text, Texture } from "pixi.js
 
 type MapKey = "local" | "metro";
 type BudgetMode = "budget" | "unlimited";
-type ToolMode = "settle" | "survey" | "inspect" | "pan";
+type ToolMode = "settle" | "station" | "track" | "survey" | "inspect" | "pan";
+type StationForm = "ground" | "elevated" | "underground";
+type StructureMode = "auto" | "ground" | "elevated" | "tunnel";
 type ViewMode = "surface" | "geology";
+
+interface StationTemplateSpec {
+  label: string;
+  tracks: number;
+  groups: Array<{ id: number; kind: string; level: number; tracks: number[] }>;
+  costMultiplier: number;
+  terminal?: boolean;
+}
 
 interface RulesConfig {
   mapPresets: Record<MapKey, { label: string; widthMeters: number; gridSize: number; cellMeters: number }>;
+  stationTemplates: Record<string, StationTemplateSpec>;
   goals: Record<string, { label: string; objectives: unknown[] }>;
+}
+
+interface Building {
+  id: number;
+  cellX: number;
+  cellY: number;
+  xM: number;
+  yM: number;
+  kind: "residential" | "workplace" | "mall" | "hospital";
+  level: number;
+  residents: number;
+  jobs: number;
+  value: number;
+  establishedDay: number;
+}
+
+interface Station {
+  id: number;
+  nodeId: number;
+  name: string;
+  form: StationForm;
+  templateId: string;
+  platformLengthCars: number;
+  lineCapacity: number;
+  xM: number;
+  yM: number;
+  platformGroups: Array<{ id: number; kind: string; level: number; tracks: number[] }>;
+  totalTracks: number;
+  terminal: boolean;
+  assignedLines: Array<{ lineId: number; track: number }>;
+}
+
+interface TrackNode {
+  id: number;
+  xM: number;
+  yM: number;
+  headingRad: number | null;
+  stationId: number | null;
+}
+
+interface TrackPoint {
+  x: number;
+  y: number;
+}
+
+interface TrackEdge {
+  id: number;
+  fromNodeId: number;
+  toNodeId: number;
+  requestedMode: StructureMode;
+  resolvedMode: Exclude<StructureMode, "auto">;
+  control1: TrackPoint;
+  control2: TrackPoint;
+  lengthM: number;
+  cost: number;
+  pierCount: number;
+  piers: TrackPoint[];
 }
 
 interface SiteCandidate {
@@ -75,7 +143,13 @@ interface GameSnapshot {
     stations: number;
     lines: number;
     trains: number;
+    trackEdges: number;
+    trackNodes: number;
   };
+  buildings: Building[];
+  stations: Station[];
+  trackNodes: TrackNode[];
+  trackEdges: TrackEdge[];
   revision: number;
   lastEvent: string | null;
 }
@@ -97,6 +171,50 @@ interface StratumInfo {
   hardness: number;
   stability: number;
   waterRisk: number;
+}
+
+interface StationQuote {
+  name: string;
+  xM: number;
+  yM: number;
+  form: StationForm;
+  templateId: string;
+  platformLengthCars: number;
+  lineCapacity: number;
+  valid: boolean;
+  reason: string | null;
+  engineeringCost: number;
+  demolitionCost: number;
+  demolitionCount: number;
+  displacedResidents: number;
+  displacedJobs: number;
+  totalCost: number;
+  affordable: boolean;
+  footprintRadiusM: number;
+}
+
+interface TrackQuote {
+  fromNodeId: number;
+  targetNodeId: number | null;
+  targetXM: number;
+  targetYM: number;
+  requestedMode: StructureMode;
+  resolvedMode: Exclude<StructureMode, "auto"> | null;
+  valid: boolean;
+  reason: string | null;
+  from: TrackPoint;
+  to: TrackPoint;
+  control1: TrackPoint;
+  control2: TrackPoint;
+  lengthM: number;
+  engineeringCost: number;
+  demolitionCost: number;
+  demolitionCount: number;
+  totalCost: number;
+  affordable: boolean;
+  pierCount: number;
+  allowedModes: Array<Exclude<StructureMode, "auto">>;
+  tunnelLayer: number | null;
 }
 
 interface ProbeCell {
@@ -130,6 +248,17 @@ const goalSelect = byId<HTMLSelectElement>("goal-select");
 const startButton = newGameForm.querySelector<HTMLButtonElement>(".start-button")!;
 const candidateList = byId<HTMLDivElement>("candidate-list");
 const settlementPanel = byId<HTMLElement>("settlement-panel");
+const stationPanel = byId<HTMLElement>("station-panel");
+const trackPanel = byId<HTMLElement>("track-panel");
+const stationFormSelect = byId<HTMLSelectElement>("station-form");
+const stationTemplateSelect = byId<HTMLSelectElement>("station-template");
+const stationLineCapacityInput = byId<HTMLInputElement>("station-line-capacity");
+const stationPlatformLengthSelect = byId<HTMLSelectElement>("station-platform-length");
+const stationQuoteCard = byId<HTMLDivElement>("station-quote");
+const trackQuoteCard = byId<HTMLDivElement>("track-quote");
+const nodeHeadingBox = byId<HTMLDivElement>("node-heading-box");
+const nodeHeadingInput = byId<HTMLInputElement>("node-heading");
+const nodeHeadingLabel = byId<HTMLElement>("node-heading-label");
 const surveyPanel = byId<HTMLElement>("survey-panel");
 const inspectPanel = byId<HTMLElement>("inspect-panel");
 const surveyRadiusInput = byId<HTMLInputElement>("survey-radius");
@@ -152,10 +281,16 @@ let viewMode: ViewMode = "surface";
 let activeTool: ToolMode = "settle";
 let simulationSpeed = 0;
 let surveyRadiusM = Number(surveyRadiusInput.value);
+let trackMode: StructureMode = "auto";
+let trackStartNodeId: number | null = null;
 let currentQuote: SurveyQuote | null = null;
+let currentStationQuote: StationQuote | null = null;
+let currentTrackQuote: TrackQuote | null = null;
 let currentProbe: ProbeCell | null = null;
 let hoverWorld: { x: number; y: number } | null = null;
 let lastQuoteAt = 0;
+let lastStationQuoteAt = 0;
+let lastTrackQuoteAt = 0;
 let lastProbeAt = 0;
 let lastSnapshotAt = 0;
 let lastFrameAt = performance.now();
@@ -254,13 +389,22 @@ function renderInfoPanels(): void {
   if (!snapshot) {
     return;
   }
+  const showStation = activeTool === "station";
+  const showTrack = activeTool === "track";
   const showSurvey = activeTool === "survey";
   const showInspect = activeTool === "inspect";
+  stationPanel.hidden = !showStation;
+  trackPanel.hidden = !showTrack;
   surveyPanel.hidden = !showSurvey;
   inspectPanel.hidden = !showInspect;
-  settlementPanel.hidden = showSurvey || showInspect;
+  settlementPanel.hidden = showStation || showTrack || showSurvey || showInspect;
 
-  if (showSurvey) {
+  if (showStation) {
+    updateStationQuoteCard();
+  } else if (showTrack) {
+    updateNodeHeadingControl();
+    updateTrackQuoteCard();
+  } else if (showSurvey) {
     updateSurveyQuoteCard();
   } else if (showInspect) {
     renderCellInfo(currentProbe);
@@ -285,6 +429,8 @@ function renderCandidateList(candidates: SiteCandidate[]): void {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "candidate";
+    button.dataset.worldX = String(candidate.xM);
+    button.dataset.worldY = String(candidate.yM);
     button.innerHTML = `
       <span class="candidate-number">${index + 1}</span>
       <span>
@@ -319,13 +465,28 @@ function renderSettlementSummary(settlement: SettlementState): void {
         )
         .join("")
     : `<p class="hint">当前为纯沙盒，没有强制目标。</p>`;
+  const stats = snapshot?.stats;
+  const metrics = stats
+    ? `
+      <div class="station-metrics">
+        <div><strong>${stats.population}</strong><span>人口</span></div>
+        <div><strong>${stats.jobs}</strong><span>岗位</span></div>
+        <div><strong>${stats.buildings}</strong><span>建筑</span></div>
+      </div>
+      <div class="station-metrics">
+        <div><strong>${stats.stations}</strong><span>车站</span></div>
+        <div><strong>${stats.trackEdges}</strong><span>轨道段</span></div>
+        <div><strong>${Math.round(stats.hospitalCoverage * 100)}%</strong><span>医疗覆盖</span></div>
+      </div>`
+    : "";
   candidateList.innerHTML = `
     <div class="quote-card">
       <span>聚落坐标</span>
       <strong>${(settlement.xM / 1000).toFixed(1)} km · ${(settlement.yM / 1000).toFixed(1)} km</strong>
     </div>
+    ${metrics}
     <div class="cell-info">${goalsHtml}</div>
-    <p class="hint">下一步：切换到“探测”查看地下岩层，或等待后续建设阶段的轨道与站点工具。</p>
+    <p class="hint">选择“车站”放置站点，再选择“轨道”从站点或自由节点开始铺设。探测完成后再尝试地下或高架工程。</p>
   `;
 }
 
@@ -409,12 +570,194 @@ function renderCellInfo(probe: ProbeCell | null): void {
   cellInfo.innerHTML = html;
 }
 
+function cubicPoint(p0: TrackPoint, c1: TrackPoint, c2: TrackPoint, p3: TrackPoint, t: number): TrackPoint {
+  const u = 1 - t;
+  const a = u * u * u;
+  const b = 3 * u * u * t;
+  const c = 3 * u * t * t;
+  const d = t * t * t;
+  return {
+    x: p0.x * a + c1.x * b + c2.x * c + p3.x * d,
+    y: p0.y * a + c1.y * b + c2.y * c + p3.y * d,
+  };
+}
+
+function curvePoints(
+  p0: TrackPoint,
+  c1: TrackPoint,
+  c2: TrackPoint,
+  p3: TrackPoint,
+  count = 24,
+): TrackPoint[] {
+  return Array.from({ length: count + 1 }, (_, index) =>
+    cubicPoint(p0, c1, c2, p3, index / count),
+  );
+}
+
+function edgeCurve(edge: TrackEdge): TrackPoint[] | null {
+  if (!snapshot) {
+    return null;
+  }
+  const from = snapshot.trackNodes.find((node) => node.id === edge.fromNodeId);
+  const to = snapshot.trackNodes.find((node) => node.id === edge.toNodeId);
+  if (!from || !to) {
+    return null;
+  }
+  return curvePoints(
+    { x: from.xM, y: from.yM },
+    edge.control1,
+    edge.control2,
+    { x: to.xM, y: to.yM },
+  );
+}
+
+function strokePolyline(
+  graphics: Graphics,
+  points: TrackPoint[],
+  color: number,
+  width: number,
+  alpha = 1,
+  dashed = false,
+): void {
+  if (points.length < 2) {
+    return;
+  }
+  let hasPath = false;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    if (dashed && index % 2 === 1) {
+      hasPath = false;
+      continue;
+    }
+    const a = points[index];
+    const b = points[index + 1];
+    if (!hasPath) {
+      graphics.moveTo(a.x, a.y);
+      hasPath = true;
+    }
+    graphics.lineTo(b.x, b.y);
+    if (dashed) {
+      hasPath = false;
+    }
+  }
+  graphics.stroke({ color, width, alpha, cap: "round", join: "round" });
+}
+
 function redrawOverlay(): void {
   if (!overlayGraphics || !snapshot) {
     return;
   }
   overlayGraphics.clear();
   overlayLabels.removeChildren().forEach((child) => child.destroy());
+
+  if (snapshot.settlement) {
+    const buildingColours: Record<Building["kind"], number> = {
+      residential: 0xefd089,
+      workplace: 0x7898b2,
+      mall: 0xe78063,
+      hospital: 0x76b9a9,
+    };
+    for (const building of snapshot.buildings) {
+      const half = 58 + building.level * 22;
+      overlayGraphics
+        .rect(building.xM - half, building.yM - half, half * 2, half * 2)
+        .fill({ color: buildingColours[building.kind], alpha: 0.95 })
+        .stroke({ color: 0xffffff, width: 18, alpha: 0.72 });
+      if (building.kind === "hospital") {
+        overlayGraphics
+          .rect(building.xM - 22, building.yM - 68, 44, 136)
+          .fill({ color: 0xffffff, alpha: 0.92 });
+        overlayGraphics
+          .rect(building.xM - 68, building.yM - 22, 136, 44)
+          .fill({ color: 0xffffff, alpha: 0.92 });
+      }
+    }
+  }
+
+  for (const edge of snapshot.trackEdges) {
+    const points = edgeCurve(edge);
+    if (!points) {
+      continue;
+    }
+    if (edge.resolvedMode === "tunnel") {
+      strokePolyline(overlayGraphics, points, 0x625987, 62, 0.96, true);
+      strokePolyline(overlayGraphics, points, 0xe9e4f4, 16, 0.48, true);
+    } else if (edge.resolvedMode === "elevated") {
+      strokePolyline(overlayGraphics, points, 0x8f5b28, 74, 0.95);
+      strokePolyline(overlayGraphics, points, 0xdda14b, 48, 1);
+    } else {
+      strokePolyline(overlayGraphics, points, 0x101a20, 70, 0.92);
+      strokePolyline(overlayGraphics, points, 0x344852, 42, 1);
+    }
+    for (const pier of edge.piers) {
+      overlayGraphics
+        .circle(pier.x, pier.y, 72)
+        .fill({ color: 0xf6efe0, alpha: 0.98 })
+        .stroke({ color: 0xa3682f, width: 24, alpha: 0.95 });
+    }
+  }
+
+  const degree = new Map<number, number>();
+  for (const edge of snapshot.trackEdges) {
+    degree.set(edge.fromNodeId, (degree.get(edge.fromNodeId) ?? 0) + 1);
+    degree.set(edge.toNodeId, (degree.get(edge.toNodeId) ?? 0) + 1);
+  }
+  for (const node of snapshot.trackNodes) {
+    const station = node.stationId === null
+      ? undefined
+      : snapshot.stations.find((candidate) => candidate.id === node.stationId);
+    if (station) {
+      const formColour =
+        station.form === "ground" ? 0x1e7f78 : station.form === "elevated" ? 0xd08936 : 0x625987;
+      overlayGraphics
+        .circle(node.xM, node.yM, 185)
+        .fill({ color: 0xf8f4e9, alpha: 0.98 })
+        .stroke({ color: formColour, width: 58, alpha: 0.98 });
+      overlayGraphics
+        .circle(node.xM, node.yM, 68)
+        .fill({ color: formColour, alpha: 1 });
+      const label = new Text({
+        text: station.name,
+        style: {
+          fontFamily: "Segoe UI, sans-serif",
+          fontSize: 118,
+          fontWeight: "700",
+          fill: 0x17252c,
+          stroke: { color: 0xf8f4e9, width: 26 },
+        },
+      });
+      label.anchor.set(0.5, 1);
+      label.position.set(node.xM, node.yM - 195);
+      overlayLabels.addChild(label);
+    } else {
+      const junction = (degree.get(node.id) ?? 0) >= 3;
+      overlayGraphics
+        .circle(node.xM, node.yM, junction ? 105 : 72)
+        .fill({ color: junction ? 0xe2553f : 0x17252c, alpha: 0.98 })
+        .stroke({ color: 0xf8f4e9, width: 24, alpha: 0.95 });
+    }
+    if (node.id === trackStartNodeId) {
+      overlayGraphics
+        .circle(node.xM, node.yM, 290)
+        .stroke({ color: 0xe2553f, width: 42, alpha: 0.94 });
+    }
+  }
+
+  if (activeTool === "track" && currentTrackQuote && trackStartNodeId !== null) {
+    const previewPoints = curvePoints(
+      currentTrackQuote.from,
+      currentTrackQuote.control1,
+      currentTrackQuote.control2,
+      currentTrackQuote.to,
+    );
+    const good = currentTrackQuote.valid && currentTrackQuote.affordable;
+    const previewColour = good ? 0x1e9a8c : 0xe2553f;
+    strokePolyline(overlayGraphics, previewPoints, 0xffffff, 112, 0.78);
+    strokePolyline(overlayGraphics, previewPoints, previewColour, 68, 0.94);
+    overlayGraphics
+      .circle(currentTrackQuote.to.x, currentTrackQuote.to.y, 115)
+      .fill({ color: previewColour, alpha: 0.94 })
+      .stroke({ color: 0xffffff, width: 28, alpha: 0.9 });
+  }
 
   if (!snapshot.settlement) {
     for (const [index, candidate] of snapshot.candidates.entries()) {
@@ -443,12 +786,19 @@ function redrawOverlay(): void {
   } else {
     const site = snapshot.settlement;
     overlayGraphics
-      .circle(site.xM, site.yM, 210)
-      .fill({ color: 0x1e7f78, alpha: 0.94 })
-      .stroke({ width: 56, color: 0xf8f4e9, alpha: 0.96 });
+      .circle(site.xM, site.yM, 150)
+      .stroke({ color: 0x1e7f78, width: 34, alpha: 0.55 });
+  }
+
+  if (activeTool === "station" && hoverWorld && currentStationQuote) {
+    const good = currentStationQuote.valid && currentStationQuote.affordable;
     overlayGraphics
-      .poly([site.xM - 78, site.yM + 74, site.xM, site.yM - 96, site.xM + 78, site.yM + 74])
-      .fill({ color: 0xf8f4e9, alpha: 0.95 });
+      .circle(hoverWorld.x, hoverWorld.y, currentStationQuote.footprintRadiusM)
+      .fill({ color: good ? 0x1e9a8c : 0xe2553f, alpha: 0.12 })
+      .stroke({ color: good ? 0x1e9a8c : 0xe2553f, width: 48, alpha: 0.9 });
+    overlayGraphics
+      .circle(hoverWorld.x, hoverWorld.y, 82)
+      .fill({ color: good ? 0x1e9a8c : 0xe2553f, alpha: 0.94 });
   }
 
   if (activeTool === "survey" && hoverWorld) {
@@ -461,7 +811,6 @@ function redrawOverlay(): void {
       .fill({ color: 0xe2553f, alpha: 0.95 });
   }
 }
-
 function applyCamera(): void {
   if (!worldLayer) {
     return;
@@ -547,6 +896,11 @@ function syncToolButtons(): void {
 function setTool(tool: ToolMode): void {
   activeTool = tool;
   currentQuote = null;
+  currentStationQuote = null;
+  currentTrackQuote = null;
+  if (tool !== "track") {
+    trackStartNodeId = null;
+  }
   syncToolButtons();
   if (tool !== "inspect") {
     currentProbe = null;
@@ -555,6 +909,10 @@ function setTool(tool: ToolMode): void {
   redrawOverlay();
   if (tool === "survey") {
     updateSurveyQuoteCard();
+  } else if (tool === "station" && hoverWorld) {
+    requestStationQuote(true);
+  } else if (tool === "track" && hoverWorld && trackStartNodeId !== null) {
+    requestTrackQuote(true);
   } else if (tool === "inspect" && hoverWorld) {
     requestProbe(true);
   }
@@ -601,11 +959,12 @@ function applySettlement(siteId: number): void {
   try {
     game.settle(siteId);
     refreshSnapshot(true);
-    activeTool = "inspect";
+    activeTool = "station";
     syncToolButtons();
     renderInfoPanels();
     redrawOverlay();
-    showToast("初始聚落已建立，现在可以探测周边地下岩层");
+    updateCursor();
+    showToast("初始聚落已建立：先探测地质，再建车站并铺设自由轨道");
   } catch (error) {
     showToast(errorMessage(error), "error");
   }
@@ -700,12 +1059,21 @@ function onPointerMove(event: PointerEvent): void {
   const world = screenToWorld(event.clientX, event.clientY);
   hoverWorld = world;
   statusCoordinates.textContent = `${(world.x / 1000).toFixed(2)} km, ${(world.y / 1000).toFixed(2)} km`;
-  if (activeTool === "survey") {
+  if (activeTool === "station") {
+    requestStationQuote();
+  } else if (activeTool === "track" && trackStartNodeId !== null) {
+    requestTrackQuote();
+  } else if (activeTool === "survey") {
     requestQuote();
   } else if (activeTool === "inspect") {
     requestProbe();
   }
-  if (activeTool === "survey" || activeTool === "settle") {
+  if (
+    activeTool === "station" ||
+    activeTool === "track" ||
+    activeTool === "survey" ||
+    activeTool === "settle"
+  ) {
     redrawOverlay();
   }
 }
@@ -745,6 +1113,10 @@ function onPointerDown(event: PointerEvent): void {
     if (nearest) {
       applySettlement(nearest.id);
     }
+  } else if (activeTool === "station") {
+    buildStationAtCursor();
+  } else if (activeTool === "track") {
+    performTrackClick();
   } else if (activeTool === "survey") {
     performSurvey();
   } else if (activeTool === "inspect") {
@@ -788,6 +1160,15 @@ function populateRulesUi(): void {
     goalSelect.append(option);
   }
   goalSelect.value = "sandbox";
+
+  stationTemplateSelect.replaceChildren();
+  for (const [key, template] of Object.entries(rules.stationTemplates)) {
+    const option = document.createElement("option");
+    option.value = key;
+    option.textContent = `${template.label} · ${template.tracks} 股道`;
+    stationTemplateSelect.append(option);
+  }
+  stationTemplateSelect.value = rules.stationTemplates["island2"] ? "island2" : Object.keys(rules.stationTemplates)[0] ?? "";
 
   document.querySelectorAll<HTMLInputElement>('input[name="map"]').forEach((input) => {
     const preset = rules.mapPresets[input.value as MapKey];
@@ -850,6 +1231,9 @@ async function startNewGame(): Promise<void> {
     surfacePixels = null;
     geologyPixels = null;
     currentQuote = null;
+    currentStationQuote = null;
+    currentTrackQuote = null;
+    trackStartNodeId = null;
     currentProbe = null;
     hoverWorld = null;
     simulationCarry = 0;
@@ -899,8 +1283,66 @@ function bindUi(): void {
       requestQuote(performance.now() + 1000);
     }
   });
+  for (const element of [
+    stationFormSelect,
+    stationTemplateSelect,
+    stationLineCapacityInput,
+    stationPlatformLengthSelect,
+  ]) {
+    element.addEventListener("input", () => {
+      currentStationQuote = null;
+      updateStationQuoteCard();
+      if (activeTool === "station" && hoverWorld) {
+        requestStationQuote(true);
+      }
+      redrawOverlay();
+    });
+  }
+
+  document.querySelectorAll<HTMLButtonElement>("#track-modes button").forEach((button) => {
+    button.addEventListener("click", () => {
+      trackMode = button.dataset.mode as StructureMode;
+      document.querySelectorAll<HTMLButtonElement>("#track-modes button").forEach((candidate) => {
+        candidate.classList.toggle("active", candidate === button);
+      });
+      currentTrackQuote = null;
+      updateTrackQuoteCard();
+      if (activeTool === "track" && hoverWorld && trackStartNodeId !== null) {
+        requestTrackQuote(true);
+      }
+      redrawOverlay();
+    });
+  });
+
+  nodeHeadingInput.addEventListener("input", () => {
+    if (!game || trackStartNodeId === null) {
+      return;
+    }
+    try {
+      const degrees = Number(nodeHeadingInput.value);
+      game.set_node_heading(trackStartNodeId, degrees);
+      nodeHeadingLabel.textContent = `${degrees}°`;
+      refreshSnapshot(true);
+      requestTrackQuote(true);
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+      updateNodeHeadingControl();
+    }
+  });
+
   window.addEventListener("resize", fitMap);
   window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (!modal.hidden) {
+      closeNewGameModal();
+    } else if (activeTool === "track" && trackStartNodeId !== null) {
+      cancelTrackDrawing();
+      showToast("已取消当前轨道起点");
+    }
+  });
 }
 
 async function initPixi(): Promise<void> {
@@ -932,8 +1374,14 @@ async function initPixi(): Promise<void> {
     if (activeTool === "survey") {
       currentQuote = null;
       updateSurveyQuoteCard();
-      redrawOverlay();
+    } else if (activeTool === "station") {
+      currentStationQuote = null;
+      updateStationQuoteCard();
+    } else if (activeTool === "track") {
+      currentTrackQuote = null;
+      updateTrackQuoteCard();
     }
+    redrawOverlay();
   });
   app.canvas.addEventListener("wheel", onWheel, { passive: false });
   app.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -979,3 +1427,288 @@ void bootstrap().catch((error) => {
   showToast(errorMessage(error), "error");
 });
 
+
+
+
+
+
+function currentStationInput(): {
+  name: string;
+  form: StationForm;
+  templateId: string;
+  platformLengthCars: number;
+  lineCapacity: number;
+} {
+  return {
+    name: "",
+    form: stationFormSelect.value as StationForm,
+    templateId: stationTemplateSelect.value,
+    platformLengthCars: Number(stationPlatformLengthSelect.value),
+    lineCapacity: Math.max(1, Math.min(12, Math.round(Number(stationLineCapacityInput.value) || 1))),
+  };
+}
+
+function updateStationQuoteCard(): void {
+  if (!currentStationQuote) {
+    stationQuoteCard.classList.remove("bad");
+    stationQuoteCard.innerHTML = `<span>将鼠标移到地图上预览车站方案</span>`;
+    return;
+  }
+  const quote = currentStationQuote;
+  const bad = !quote.valid || !quote.affordable;
+  stationQuoteCard.classList.toggle("bad", bad);
+  const status = quote.reason ?? "点击地图立即建成";
+  stationQuoteCard.innerHTML = `
+    <span>${escapeHtml(quote.templateId)} · ${quote.lineCapacity} 条接入线 · ${quote.platformLengthCars} 节站台</span>
+    <strong>${formatMoney(quote.totalCost, false)}</strong>
+    <div class="quote-grid">
+      <span>土建费用</span><strong>${formatMoney(quote.engineeringCost, false)}</strong>
+      <span>征地 ${quote.demolitionCount} 栋</span><strong>${formatMoney(quote.demolitionCost, false)}</strong>
+      <span>站体占地</span><strong>${Math.round(quote.footprintRadiusM)} m 半径</strong>
+      <span>搬迁居民/岗位</span><strong>${quote.displacedResidents} / ${quote.displacedJobs}</strong>
+    </div>
+    <span>${escapeHtml(status)}</span>
+  `;
+}
+
+function updateTrackQuoteCard(): void {
+  if (!currentTrackQuote) {
+    trackQuoteCard.classList.remove("bad");
+    trackQuoteCard.innerHTML = `<span>选择起点后预览长度、结构、桥墩与征地费用</span>`;
+    return;
+  }
+  const quote = currentTrackQuote;
+  const bad = !quote.valid || !quote.affordable;
+  trackQuoteCard.classList.toggle("bad", bad);
+  const mode = quote.resolvedMode ? modeLabel(quote.resolvedMode) : "无可行结构";
+  const status = quote.reason ?? "点击目标位置或节点完成铺设";
+  trackQuoteCard.innerHTML = `
+    <span>${mode} · ${(quote.lengthM / 1000).toFixed(2)} km · ${quote.pierCount} 个桥墩</span>
+    <strong>${formatMoney(quote.totalCost, false)}</strong>
+    <div class="quote-grid">
+      <span>工程费用</span><strong>${formatMoney(quote.engineeringCost, false)}</strong>
+      <span>征地 ${quote.demolitionCount} 栋</span><strong>${formatMoney(quote.demolitionCost, false)}</strong>
+      <span>可选结构</span><strong>${quote.allowedModes.map(modeLabel).join(" / ") || "—"}</strong>
+      <span>隧道岩层</span><strong>${quote.tunnelLayer === null ? "—" : `第 ${quote.tunnelLayer + 1} 层`}</strong>
+    </div>
+    <span>${escapeHtml(status)}</span>
+  `;
+}
+
+function updateNodeHeadingControl(): void {
+  if (trackStartNodeId === null || !snapshot) {
+    nodeHeadingBox.hidden = true;
+    return;
+  }
+  const node = snapshot.trackNodes.find((candidate) => candidate.id === trackStartNodeId);
+  if (!node) {
+    trackStartNodeId = null;
+    nodeHeadingBox.hidden = true;
+    return;
+  }
+  nodeHeadingBox.hidden = false;
+  if (node.headingRad === null) {
+    nodeHeadingLabel.textContent = "自动";
+  } else {
+    const degrees = Math.round((node.headingRad * 180) / Math.PI);
+    nodeHeadingInput.value = String(degrees);
+    nodeHeadingLabel.textContent = `${degrees}°`;
+  }
+}
+
+function modeLabel(mode: Exclude<StructureMode, "auto">): string {
+  const labels: Record<Exclude<StructureMode, "auto">, string> = {
+    ground: "地面",
+    elevated: "高架/桥梁",
+    tunnel: "隧道",
+  };
+  return labels[mode];
+}
+
+
+
+function requestStationQuote(force = false): void {
+  if (!game || !hoverWorld || activeTool !== "station") {
+    return;
+  }
+  const now = performance.now();
+  if (!force && now - lastStationQuoteAt < 90) {
+    return;
+  }
+  lastStationQuoteAt = now;
+  try {
+    currentStationQuote = JSON.parse(
+      game.station_quote_json(hoverWorld.x, hoverWorld.y, JSON.stringify(currentStationInput())),
+    ) as StationQuote;
+    updateStationQuoteCard();
+    redrawOverlay();
+  } catch (error) {
+    currentStationQuote = null;
+    updateStationQuoteCard();
+    showToast(errorMessage(error), "error");
+  }
+}
+
+function buildStationAtCursor(): void {
+  if (!game || !snapshot || !hoverWorld) {
+    return;
+  }
+  if (!snapshot.settlement) {
+    showToast("请先选择初始聚落，再建设车站", "error");
+    return;
+  }
+  try {
+    const input = currentStationInput();
+    const outcome = JSON.parse(
+      game.build_station_json(hoverWorld.x, hoverWorld.y, JSON.stringify(input)),
+    ) as { stationId: number; totalCost: number; demolitionCount: number };
+    currentStationQuote = null;
+    refreshSnapshot(true);
+    renderInfoPanels();
+    redrawOverlay();
+    showToast(
+      `车站 #${outcome.stationId} 建成，花费 ${formatMoney(outcome.totalCost, false)}，征地 ${outcome.demolitionCount} 栋`,
+    );
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+
+function nearestTrackNode(point: TrackPoint, maxDistanceM: number): TrackNode | null {
+  if (!snapshot) {
+    return null;
+  }
+  let nearest: TrackNode | null = null;
+  let nearestDistance = maxDistanceM;
+  for (const node of snapshot.trackNodes) {
+    const distance = Math.hypot(point.x - node.xM, point.y - node.yM);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearest = node;
+    }
+  }
+  return nearest;
+}
+
+function requestTrackQuote(force = false): void {
+  if (
+    !game ||
+    !hoverWorld ||
+    activeTool !== "track" ||
+    trackStartNodeId === null
+  ) {
+    return;
+  }
+  const now = performance.now();
+  if (!force && now - lastTrackQuoteAt < 75) {
+    return;
+  }
+  lastTrackQuoteAt = now;
+  const targetNode = nearestTrackNode(hoverWorld, 360);
+  const canSnap = targetNode !== null && targetNode.id !== trackStartNodeId;
+  const targetNodeId = canSnap ? targetNode.id : 0;
+  const targetX = canSnap ? targetNode.xM : hoverWorld.x;
+  const targetY = canSnap ? targetNode.yM : hoverWorld.y;
+  try {
+    currentTrackQuote = JSON.parse(
+      game.track_quote_json(
+        trackStartNodeId,
+        targetX,
+        targetY,
+        targetNodeId,
+        trackMode,
+      ),
+    ) as TrackQuote;
+    updateTrackQuoteCard();
+    redrawOverlay();
+  } catch (error) {
+    currentTrackQuote = null;
+    updateTrackQuoteCard();
+    showToast(errorMessage(error), "error");
+  }
+}
+
+function cancelTrackDrawing(): void {
+  trackStartNodeId = null;
+  currentTrackQuote = null;
+  updateNodeHeadingControl();
+  updateTrackQuoteCard();
+  redrawOverlay();
+}
+
+function performTrackClick(): void {
+  if (!game || !snapshot || !hoverWorld) {
+    return;
+  }
+  if (!snapshot.settlement) {
+    showToast("请先选择初始聚落，再铺设轨道", "error");
+    return;
+  }
+  if (trackStartNodeId === null) {
+    const existing = nearestTrackNode(hoverWorld, 320);
+    try {
+      if (existing) {
+        trackStartNodeId = existing.id;
+      } else {
+        const nodeId = game.add_track_node(hoverWorld.x, hoverWorld.y);
+        refreshSnapshot(true);
+        trackStartNodeId = nodeId;
+      }
+      currentTrackQuote = null;
+      updateNodeHeadingControl();
+      updateTrackQuoteCard();
+      redrawOverlay();
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    }
+    return;
+  }
+
+  const nearNode = nearestTrackNode(hoverWorld, 360);
+  if (nearNode?.id === trackStartNodeId) {
+    cancelTrackDrawing();
+    showToast("已取消当前轨道起点");
+    return;
+  }
+  requestTrackQuote(true);
+  if (!currentTrackQuote || !currentTrackQuote.valid) {
+    showToast(currentTrackQuote?.reason ?? "当前曲线无法施工", "error");
+    return;
+  }
+  if (!currentTrackQuote.affordable) {
+    showToast(currentTrackQuote.reason ?? "资金不足", "error");
+    return;
+  }
+  try {
+    const targetNodeId = nearNode?.id ?? 0;
+    const targetX = nearNode?.xM ?? hoverWorld.x;
+    const targetY = nearNode?.yM ?? hoverWorld.y;
+    const outcome = JSON.parse(
+      game.build_track_json(
+        trackStartNodeId,
+        targetX,
+        targetY,
+        targetNodeId,
+        trackMode,
+      ),
+    ) as {
+      edgeId: number;
+      toNodeId: number;
+      resolvedMode: Exclude<StructureMode, "auto">;
+      lengthM: number;
+      totalCost: number;
+      demolitionCount: number;
+    };
+    refreshSnapshot(true);
+    trackStartNodeId = outcome.toNodeId;
+    currentTrackQuote = null;
+    updateNodeHeadingControl();
+    updateTrackQuoteCard();
+    redrawOverlay();
+    showToast(
+      `轨道段 #${outcome.edgeId} 建成：${modeLabel(outcome.resolvedMode)}，${(outcome.lengthM / 1000).toFixed(2)} km，花费 ${formatMoney(outcome.totalCost, false)}`,
+    );
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}

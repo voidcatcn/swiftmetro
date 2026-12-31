@@ -749,3 +749,77 @@ input[type="range"] {
 }
 
 
+
+.field.compact {
+  margin-bottom: 10px;
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.segmented.wide {
+  width: 100%;
+  margin: 12px 0;
+}
+
+.segmented.wide button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.node-heading-box {
+  margin: 10px 0 12px;
+  padding: 10px 11px 4px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.52);
+}
+
+.node-heading-box .range-row {
+  margin-top: 0;
+}
+
+.quote-card .quote-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 12px;
+  margin-top: 8px;
+}
+
+.quote-card .quote-grid span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.quote-card .quote-grid strong {
+  margin: 0;
+  font-size: 11px;
+}
+
+.station-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.station-metrics div {
+  padding: 8px 7px;
+  border-radius: 9px;
+  background: rgba(23, 37, 44, 0.055);
+  text-align: center;
+}
+
+.station-metrics strong {
+  display: block;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.station-metrics span {
+  color: var(--muted);
+  font-size: 9px;
+}

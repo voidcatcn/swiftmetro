@@ -1,7 +1,11 @@
 use std::fmt::Display;
 
+use serde::Deserialize;
 use serde_json::json;
-use swiftmetro_core::{GameConfig, GameState, SurfaceKind, WaterKind};
+use swiftmetro_core::{
+    GameConfig, GameState, StationForm, StationPlanRequest, StructureMode, SurfaceKind,
+    TrackPlanRequest, WaterKind,
+};
 use wasm_bindgen::prelude::*;
 
 fn js_error(error: impl Display) -> JsValue {
@@ -17,6 +21,17 @@ pub fn game_rules_json() -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn swiftmetro_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StationInput {
+    #[serde(default)]
+    name: String,
+    form: String,
+    template_id: String,
+    platform_length_cars: u8,
+    line_capacity: u8,
 }
 
 #[wasm_bindgen]
@@ -78,6 +93,78 @@ impl SwiftMetroGame {
 
     pub fn advance_ms(&mut self, delta_ms: u32) -> Result<bool, JsValue> {
         Ok(self.inner.advance_ms(delta_ms as u64))
+    }
+
+    pub fn add_track_node(&mut self, x_m: f64, y_m: f64) -> Result<u32, JsValue> {
+        self.inner.add_track_node(x_m, y_m).map_err(js_error)
+    }
+
+    pub fn station_quote_json(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        input_json: &str,
+    ) -> Result<String, JsValue> {
+        let request = station_request(x_m, y_m, input_json)?;
+        let quote = self.inner.preview_station(&request).map_err(js_error)?;
+        serde_json::to_string(&quote).map_err(js_error)
+    }
+
+    pub fn build_station_json(
+        &mut self,
+        x_m: f64,
+        y_m: f64,
+        input_json: &str,
+    ) -> Result<String, JsValue> {
+        let request = station_request(x_m, y_m, input_json)?;
+        let outcome = self.inner.build_station(&request).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn track_quote_json(
+        &self,
+        from_node_id: u32,
+        target_x_m: f64,
+        target_y_m: f64,
+        target_node_id: u32,
+        mode: &str,
+    ) -> Result<String, JsValue> {
+        let mode = StructureMode::parse(mode).ok_or_else(|| js_error("未知轨道结构形式"))?;
+        let request = TrackPlanRequest {
+            from_node_id,
+            target_x_m,
+            target_y_m,
+            target_node_id: (target_node_id != 0).then_some(target_node_id),
+            requested_mode: mode,
+        };
+        let quote = self.inner.preview_track(&request).map_err(js_error)?;
+        serde_json::to_string(&quote).map_err(js_error)
+    }
+
+    pub fn build_track_json(
+        &mut self,
+        from_node_id: u32,
+        target_x_m: f64,
+        target_y_m: f64,
+        target_node_id: u32,
+        mode: &str,
+    ) -> Result<String, JsValue> {
+        let mode = StructureMode::parse(mode).ok_or_else(|| js_error("未知轨道结构形式"))?;
+        let request = TrackPlanRequest {
+            from_node_id,
+            target_x_m,
+            target_y_m,
+            target_node_id: (target_node_id != 0).then_some(target_node_id),
+            requested_mode: mode,
+        };
+        let outcome = self.inner.build_track(&request).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn set_node_heading(&mut self, node_id: u32, heading_degrees: f64) -> Result<(), JsValue> {
+        self.inner
+            .set_node_heading(node_id, heading_degrees)
+            .map_err(js_error)
     }
 
     pub fn probe_cell_json(
@@ -147,4 +234,18 @@ impl SwiftMetroGame {
         }
         Ok(response.to_string())
     }
+}
+
+fn station_request(x_m: f64, y_m: f64, input_json: &str) -> Result<StationPlanRequest, JsValue> {
+    let input: StationInput = serde_json::from_str(input_json).map_err(js_error)?;
+    let form = StationForm::parse(&input.form).ok_or_else(|| js_error("未知车站形态"))?;
+    Ok(StationPlanRequest {
+        name: input.name,
+        x_m,
+        y_m,
+        form,
+        template_id: input.template_id,
+        platform_length_cars: input.platform_length_cars,
+        line_capacity: input.line_capacity,
+    })
 }

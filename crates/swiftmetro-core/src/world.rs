@@ -307,8 +307,15 @@ impl World {
                 {
                     SurfaceKind::Mountain as u8
                 } else if s > 0.052
-                    || (h > 0.48
-                        && hash_unit(x as i32 / 2, y as i32 / 2, seed ^ 0x1357_9BDF) > 0.72)
+                    || (h > 0.46
+                        && fbm(
+                            seed ^ 0x1357_9BDF,
+                            x as f32 / nf * 11.5 + 2.3,
+                            y as f32 / nf * 11.5 - 4.7,
+                            3,
+                            2.0,
+                            0.5,
+                        ) > 0.34)
                 {
                     SurfaceKind::ExposedRock as u8
                 } else {

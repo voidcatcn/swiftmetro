@@ -44,6 +44,12 @@
         <button class="tool active" data-tool="settle" title="选择初始聚落">
           <span class="tool-icon">⌂</span><span>定居</span>
         </button>
+        <button class="tool" data-tool="station" title="建设车站">
+          <span class="tool-icon">▣</span><span>车站</span>
+        </button>
+        <button class="tool" data-tool="track" title="铺设自由轨道">
+          <span class="tool-icon">⌒</span><span>轨道</span>
+        </button>
         <button class="tool" data-tool="survey" title="区域地质探测">
           <span class="tool-icon">◎</span><span>探测</span>
         </button>
@@ -61,6 +67,65 @@
           <h2>选择初始聚落</h2>
           <p class="muted">地形与种子已生成。点击地图上的候选标记，或从下方列表选择。</p>
           <div id="candidate-list" class="candidate-list"></div>
+        </section>
+
+        <section id="station-panel" hidden>
+          <p class="eyebrow">车站工程</p>
+          <h2>建设车站</h2>
+          <p class="muted">接入线路数是逻辑名额，与站台股道数和站台长度相互独立。</p>
+          <label class="field compact">
+            <span>站体形态</span>
+            <select id="station-form">
+              <option value="ground">地面站</option>
+              <option value="elevated">高架站</option>
+              <option value="underground">地下站</option>
+            </select>
+          </label>
+          <label class="field compact">
+            <span>站台与换乘模板</span>
+            <select id="station-template"></select>
+          </label>
+          <div class="field-grid">
+            <label class="field compact">
+              <span>可接入线路数</span>
+              <input id="station-line-capacity" type="number" min="1" max="12" step="1" value="3" />
+            </label>
+            <label class="field compact">
+              <span>站台有效长度</span>
+              <select id="station-platform-length">
+                <option value="4">4 节</option>
+                <option value="6" selected>6 节</option>
+                <option value="8">8 节</option>
+              </select>
+            </label>
+          </div>
+          <div class="quote-card" id="station-quote">
+            <span>将鼠标移到地图上预览车站方案</span>
+          </div>
+          <p class="hint">点击地图立即建成。地面与高架设施会触发征地补偿；地下站需要已完成探测并满足固定岩体门槛。</p>
+        </section>
+
+        <section id="track-panel" hidden>
+          <p class="eyebrow">轨道工程</p>
+          <h2>自由轨道</h2>
+          <p class="muted">点击地图放置起点，移动鼠标预览曲线，再点击空地或节点连接。按 Esc 取消当前起点。</p>
+          <div class="segmented wide" id="track-modes" aria-label="轨道结构形式">
+            <button type="button" data-mode="auto" class="active">自动</button>
+            <button type="button" data-mode="ground">地面</button>
+            <button type="button" data-mode="elevated">高架</button>
+            <button type="button" data-mode="tunnel">隧道</button>
+          </div>
+          <div class="node-heading-box" id="node-heading-box" hidden>
+            <label class="range-row" for="node-heading">
+              <span>当前节点方向</span>
+              <strong id="node-heading-label">自动</strong>
+            </label>
+            <input id="node-heading" type="range" min="-180" max="180" step="5" value="0" />
+          </div>
+          <div class="quote-card" id="track-quote">
+            <span>选择起点后预览长度、结构、桥墩与征地费用</span>
+          </div>
+          <p class="hint">曲线两端自动保持相切；车站的 180° 直通方向由首个接入方向确定，也可在只连接一条轨道时调整节点方向。</p>
         </section>
 
         <section id="survey-panel" hidden>
@@ -162,5 +227,3 @@
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
-
-

@@ -15,7 +15,7 @@
     }
   },
   "geology": {
-    "seaLevel": 0.30,
+    "seaLevel": 0.3,
     "lakeLevel": 0.335,
     "riverAccumulationBase": 560,
     "minTunnelStability": 0.58,
@@ -27,8 +27,8 @@
         "color": "#b8ad8c",
         "hardness": 0.08,
         "baseStability": 0.18,
-        "permeability": 0.90,
-        "caveRisk": 0.0,
+        "permeability": 0.9,
+        "caveRisk": 0,
         "tunnelable": false
       },
       {
@@ -38,7 +38,7 @@
         "hardness": 0.12,
         "baseStability": 0.22,
         "permeability": 0.86,
-        "caveRisk": 0.0,
+        "caveRisk": 0,
         "tunnelable": false
       },
       {
@@ -46,9 +46,9 @@
         "name": "软黏土",
         "color": "#a99f8a",
         "hardness": 0.15,
-        "baseStability": 0.30,
+        "baseStability": 0.3,
         "permeability": 0.46,
-        "caveRisk": 0.0,
+        "caveRisk": 0,
         "tunnelable": false
       },
       {
@@ -58,7 +58,7 @@
         "hardness": 0.45,
         "baseStability": 0.62,
         "permeability": 0.26,
-        "caveRisk": 0.0,
+        "caveRisk": 0,
         "tunnelable": true
       },
       {
@@ -87,7 +87,7 @@
         "color": "#9ca79c",
         "hardness": 0.68,
         "baseStability": 0.76,
-        "permeability": 0.30,
+        "permeability": 0.3,
         "caveRisk": 0.56,
         "tunnelable": true
       },
@@ -98,7 +98,7 @@
         "hardness": 0.92,
         "baseStability": 0.91,
         "permeability": 0.08,
-        "caveRisk": 0.0,
+        "caveRisk": 0,
         "tunnelable": true
       },
       {
@@ -107,7 +107,7 @@
         "color": "#575d66",
         "hardness": 0.87,
         "baseStability": 0.88,
-        "permeability": 0.10,
+        "permeability": 0.1,
         "caveRisk": 0.02,
         "tunnelable": true
       }
@@ -123,12 +123,12 @@
     "startingBudget": 80000000,
     "fare": 4,
     "monthlySubsidy": 1200000,
-    "surveyCostMultiplier": 1.0
+    "surveyCostMultiplier": 1
   },
   "trains": {
     "a": {
       "label": "A 型车",
-      "widthMeters": 3.0,
+      "widthMeters": 3,
       "capacityPerCar": 310,
       "speedMetersPerSecond": 82,
       "costPerCar": 7500000
@@ -149,16 +149,187 @@
     "first-city": {
       "label": "初具规模",
       "objectives": [
-        { "type": "servedPopulation", "target": 3000 },
-        { "type": "hospitalCoverage", "target": 0.65 }
+        {
+          "type": "servedPopulation",
+          "target": 3000
+        },
+        {
+          "type": "hospitalCoverage",
+          "target": 0.65
+        }
       ]
     },
     "commuter-network": {
       "label": "通勤网络",
       "objectives": [
-        { "type": "completedTrips", "target": 1200 },
-        { "type": "averageWaitSeconds", "comparison": "atMost", "target": 180 }
+        {
+          "type": "completedTrips",
+          "target": 1200
+        },
+        {
+          "type": "averageWaitSeconds",
+          "comparison": "atMost",
+          "target": 180
+        }
       ]
+    }
+  },
+  "construction": {
+    "trackHalfWidthM": 25,
+    "elevatedClearanceM": 120,
+    "pierSpacingM": 240,
+    "pierSearchRadiusM": 70,
+    "demolitionCompensationMultiplier": 1.15,
+    "groundCostPerKm": 9000000,
+    "tunnelCostPerKm": 26000000,
+    "elevatedCostPerKm": 14000000,
+    "bridgeCostPerKm": 34000000,
+    "nodeCost": 150000,
+    "stationBaseCost": 2500000,
+    "platformCarCost": 280000,
+    "lineCapacityUnitCost": 350000,
+    "groundEarthworkMultiplier": 0.42
+  },
+  "stationTemplates": {
+    "side2": {
+      "label": "侧式双线站",
+      "tracks": 2,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "side",
+          "level": 0,
+          "tracks": [
+            0
+          ]
+        },
+        {
+          "id": 1,
+          "kind": "side",
+          "level": 0,
+          "tracks": [
+            1
+          ]
+        }
+      ],
+      "costMultiplier": 1
+    },
+    "island2": {
+      "label": "岛式双线站",
+      "tracks": 2,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            0,
+            1
+          ]
+        }
+      ],
+      "costMultiplier": 1.1
+    },
+    "twinIsland4": {
+      "label": "双岛四线站",
+      "tracks": 4,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            0,
+            1
+          ]
+        },
+        {
+          "id": 1,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            2,
+            3
+          ]
+        }
+      ],
+      "costMultiplier": 1.7
+    },
+    "stackedIsland4": {
+      "label": "上下叠岛站",
+      "tracks": 4,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            0,
+            1
+          ]
+        },
+        {
+          "id": 1,
+          "kind": "island",
+          "level": 1,
+          "tracks": [
+            2,
+            3
+          ]
+        }
+      ],
+      "costMultiplier": 2
+    },
+    "hub6": {
+      "label": "六线枢纽站",
+      "tracks": 6,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            0,
+            1
+          ]
+        },
+        {
+          "id": 1,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            2,
+            3
+          ]
+        },
+        {
+          "id": 2,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            4,
+            5
+          ]
+        }
+      ],
+      "costMultiplier": 2.8
+    },
+    "terminal2": {
+      "label": "终点折返站",
+      "tracks": 2,
+      "groups": [
+        {
+          "id": 0,
+          "kind": "island",
+          "level": 0,
+          "tracks": [
+            0,
+            1
+          ]
+        }
+      ],
+      "costMultiplier": 1.2,
+      "terminal": true
     }
   }
 }

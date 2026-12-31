@@ -21,6 +21,8 @@ pub struct GameConfig {
     pub geology: GeologyConfig,
     pub survey: SurveyConfig,
     pub economy: EconomyConfig,
+    pub construction: ConstructionConfig,
+    pub station_templates: BTreeMap<String, StationTemplateSpec>,
     pub trains: BTreeMap<String, TrainSpec>,
     pub goals: BTreeMap<String, GoalPreset>,
 }
@@ -74,6 +76,45 @@ pub struct EconomyConfig {
     pub fare: f64,
     pub monthly_subsidy: f64,
     pub survey_cost_multiplier: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConstructionConfig {
+    pub track_half_width_m: f64,
+    pub elevated_clearance_m: f64,
+    pub pier_spacing_m: f64,
+    pub pier_search_radius_m: f64,
+    pub demolition_compensation_multiplier: f64,
+    pub ground_cost_per_km: f64,
+    pub tunnel_cost_per_km: f64,
+    pub elevated_cost_per_km: f64,
+    pub bridge_cost_per_km: f64,
+    pub node_cost: f64,
+    pub station_base_cost: f64,
+    pub platform_car_cost: f64,
+    pub line_capacity_unit_cost: f64,
+    pub ground_earthwork_multiplier: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationTemplateSpec {
+    pub label: String,
+    pub tracks: u8,
+    pub groups: Vec<PlatformGroupSpec>,
+    pub cost_multiplier: f64,
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformGroupSpec {
+    pub id: u8,
+    pub kind: String,
+    pub level: u8,
+    pub tracks: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -142,6 +183,50 @@ impl GameConfig {
         }
         if !self.goals.contains_key("sandbox") {
             return Err(ConfigError::Validation("缺少 sandbox 目标预设".to_owned()));
+        }
+        let c = &self.construction;
+        if c.ground_cost_per_km <= 0.0
+            || c.tunnel_cost_per_km <= 0.0
+            || c.elevated_cost_per_km <= 0.0
+            || c.bridge_cost_per_km <= 0.0
+            || c.station_base_cost <= 0.0
+            || c.pier_spacing_m <= 0.0
+        {
+            return Err(ConfigError::Validation(
+                "建设成本与桥墩间距必须大于 0".to_owned(),
+            ));
+        }
+        if self.station_templates.is_empty() {
+            return Err(ConfigError::Validation("没有车站模板".to_owned()));
+        }
+        for (key, template) in &self.station_templates {
+            if template.tracks == 0 || template.groups.is_empty() || template.cost_multiplier <= 0.0
+            {
+                return Err(ConfigError::Validation(format!("车站模板 {key} 配置无效")));
+            }
+            let mut seen_tracks = vec![false; template.tracks as usize];
+            for group in &template.groups {
+                if !matches!(group.kind.as_str(), "side" | "island") {
+                    return Err(ConfigError::Validation(format!(
+                        "车站模板 {key} 的平台类型 {} 无效",
+                        group.kind
+                    )));
+                }
+                for &track in &group.tracks {
+                    let index = track as usize;
+                    if index >= seen_tracks.len() || seen_tracks[index] {
+                        return Err(ConfigError::Validation(format!(
+                            "车站模板 {key} 的股道 {track} 重复或越界"
+                        )));
+                    }
+                    seen_tracks[index] = true;
+                }
+            }
+            if seen_tracks.iter().any(|seen| !seen) {
+                return Err(ConfigError::Validation(format!(
+                    "车站模板 {key} 存在未分配的股道"
+                )));
+            }
         }
         Ok(())
     }
