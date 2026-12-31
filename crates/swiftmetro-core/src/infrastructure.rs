@@ -209,6 +209,8 @@ pub struct TrackPlanRequest {
     pub target_y_m: f64,
     pub target_node_id: Option<u32>,
     pub requested_mode: StructureMode,
+    pub start_heading_override_rad: Option<f64>,
+    pub end_heading_override_rad: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +384,73 @@ impl InfrastructureState {
             false
         }
     }
+
+    pub fn remove_edge(&mut self, edge_id: u32) -> Option<TrackEdge> {
+        let index = self.edges.iter().position(|edge| edge.id == edge_id)?;
+        Some(self.edges.remove(index))
+    }
+
+    pub fn remove_node(&mut self, node_id: u32) -> Option<TrackNode> {
+        let index = self.nodes.iter().position(|node| node.id == node_id)?;
+        Some(self.nodes.remove(index))
+    }
+
+    pub fn remove_station(&mut self, station_id: u32) -> Option<Station> {
+        let index = self
+            .stations
+            .iter()
+            .position(|station| station.id == station_id)?;
+        Some(self.stations.remove(index))
+    }
+
+    pub fn reassign_station_tracks(&mut self, station_id: u32) {
+        let Some(station) = self.station_mut(station_id) else {
+            return;
+        };
+        let line_ids: Vec<u32> = station
+            .assigned_lines
+            .iter()
+            .map(|assignment| assignment.line_id)
+            .collect();
+        station.assigned_lines.clear();
+        let track_count = station.total_tracks.max(1);
+        for line_id in line_ids {
+            let mut best_track = 0_u8;
+            let mut best_count = usize::MAX;
+            for track in 0..track_count {
+                let count = station
+                    .assigned_lines
+                    .iter()
+                    .filter(|assignment| assignment.track == track)
+                    .count();
+                if count < best_count {
+                    best_count = count;
+                    best_track = track;
+                }
+            }
+            station.assigned_lines.push(LinePlatformAssignment {
+                line_id,
+                track: best_track,
+            });
+        }
+    }
+
+    pub fn prune_free_nodes(&mut self) -> Vec<u32> {
+        let used_nodes: std::collections::BTreeSet<u32> = self
+            .edges
+            .iter()
+            .flat_map(|edge| [edge.from_node_id, edge.to_node_id])
+            .collect();
+        let mut removed = Vec::new();
+        self.nodes.retain(|node| {
+            let keep = node.station_id.is_some() || used_nodes.contains(&node.id);
+            if !keep {
+                removed.push(node.id);
+            }
+            keep
+        });
+        removed
+    }
 }
 
 pub fn cubic_point(p0: Point, c1: Point, c2: Point, p3: Point, t: f64) -> Point {
@@ -459,6 +528,59 @@ fn heading_vector(angle: f64) -> Point {
     Point::new(angle.cos(), angle.sin())
 }
 
+fn normalize_angle(angle: f64) -> f64 {
+    angle.sin().atan2(angle.cos())
+}
+
+fn outward_angle_for_edge(edge: &TrackEdge, node: &TrackNode) -> Option<f64> {
+    let node_point = Point::new(node.x_m, node.y_m);
+    let vector = if edge.from_node_id == node.id {
+        edge.control1.minus(node_point)
+    } else if edge.to_node_id == node.id {
+        edge.control2.minus(node_point)
+    } else {
+        return None;
+    };
+    if vector.length() <= 1e-6 {
+        None
+    } else {
+        Some(vector.y.atan2(vector.x))
+    }
+}
+
+fn occupied_outward_angles(infrastructure: &InfrastructureState, node: &TrackNode) -> Vec<f64> {
+    infrastructure
+        .edges
+        .iter()
+        .filter_map(|edge| outward_angle_for_edge(edge, node))
+        .collect()
+}
+
+fn continuation_heading(infrastructure: &InfrastructureState, node: &TrackNode) -> Option<f64> {
+    let occupied = occupied_outward_angles(infrastructure, node);
+    if occupied.is_empty() {
+        return None;
+    }
+    if occupied.len() == 1 {
+        return Some(normalize_angle(occupied[0] + std::f64::consts::PI));
+    }
+    node.heading_rad
+        .or_else(|| Some(normalize_angle(occupied[0] + std::f64::consts::PI)))
+}
+
+fn target_arrival_heading(
+    infrastructure: &InfrastructureState,
+    node: &TrackNode,
+    chord_heading: f64,
+) -> f64 {
+    let occupied = occupied_outward_angles(infrastructure, node);
+    match occupied.len() {
+        0 => node.heading_rad.unwrap_or(chord_heading),
+        1 => occupied[0],
+        _ => node.heading_rad.unwrap_or(chord_heading),
+    }
+}
+
 fn station_form_required_mode(
     infrastructure: &InfrastructureState,
     node_id: u32,
@@ -519,10 +641,19 @@ impl InfrastructureState {
         }
 
         let chord_heading = heading_between(from, to);
-        let start_heading = from_node.heading_rad.unwrap_or(chord_heading);
-        let end_heading = target_node
-            .and_then(|node| node.heading_rad)
-            .unwrap_or(chord_heading);
+        let continuation = continuation_heading(self, from_node);
+        let start_heading = if let Some(override_heading) = request.start_heading_override_rad {
+            override_heading
+        } else if let Some(base) = continuation {
+            base
+        } else {
+            from_node.heading_rad.unwrap_or(chord_heading)
+        };
+        let end_heading = request.end_heading_override_rad.unwrap_or_else(|| {
+            target_node
+                .map(|node| target_arrival_heading(self, node, chord_heading))
+                .unwrap_or(chord_heading)
+        });
         let handle = direct_distance * 0.32;
         let control1 = from.plus(heading_vector(start_heading).scale(handle));
         let control2 = to.minus(heading_vector(end_heading).scale(handle));
@@ -1165,7 +1296,7 @@ fn find_foundation_pier(
     best.map(|(_, point, layer)| (point, layer))
 }
 
-fn station_cost(
+pub fn station_cost(
     config: &GameConfig,
     template: &StationTemplateSpec,
     platform_length_cars: u8,

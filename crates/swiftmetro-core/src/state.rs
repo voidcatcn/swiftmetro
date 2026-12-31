@@ -4,19 +4,22 @@ use thiserror::Error;
 use crate::city::{BlockedArea, Building, CityGrowthReport, CityState, CitySummary, GrowthAnchor};
 use crate::config::{ConfigError, GameConfig, GoalPreset, MapPreset};
 use crate::infrastructure::{
-    sample_control_curve, EdgeDirection, InfrastructureState, Point, Station, StationForm,
-    StationPlanRequest, StructureMode, TrackEdge, TrackNode, TrackPlanRequest,
+    sample_control_curve, station_cost, EdgeDirection, InfrastructureState, Point, Station,
+    StationEngineeringPlan, StationForm, StationPlanRequest, StructureMode, TrackEdge, TrackNode,
+    TrackPlanRequest,
 };
 use crate::operations::{
     passengers_for_snapshot, step_operations, LineMutationOutcome, OperationError, OperationsState,
     Passenger, ServicePlan, Train, TrainComposition, TransitLine,
 };
-use crate::world::SiteCandidate;
-use crate::world::World;
+use crate::world::{estimate_settlement_population, World};
 
 pub const FIXED_STEP_MS: u64 = 250;
 pub const GAME_DAY_MS: u64 = 24_000;
 pub const GAME_MONTH_DAYS: u64 = 30;
+const STATION_MAINTENANCE_PER_MONTH: f64 = 30_000.0;
+const TRACK_MAINTENANCE_PER_KM_MONTH: f64 = 45_000.0;
+const TRAIN_MAINTENANCE_PER_CAR_MONTH: f64 = 9_000.0;
 
 #[derive(Debug, Error)]
 pub enum GameError {
@@ -44,7 +47,7 @@ pub enum GameError {
     InvalidMode(String),
     #[error("轨道节点不存在：{0}")]
     UnknownNode(u32),
-    #[error("当前节点已有两条以上轨道，不能再单独调整方向")]
+    #[error("当前节点已接入轨道，请使用可视化连接角度")]
     NodeHeadingLocked,
     #[error("方向角无效")]
     InvalidHeading,
@@ -132,6 +135,8 @@ pub struct SurveyOutcome {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StationQuote {
+    pub mode: String,
+    pub station_id: Option<u32>,
     pub name: String,
     pub x_m: f64,
     pub y_m: f64,
@@ -204,6 +209,15 @@ pub struct TrackOutcome {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DemolitionOutcome {
+    pub target_kind: String,
+    pub target_id: u32,
+    pub removed_edges: Vec<u32>,
+    pub refund: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ObjectiveProgress {
     #[serde(rename = "type")]
     pub kind: String,
@@ -220,6 +234,26 @@ pub struct GoalSnapshot {
     pub label: String,
     pub objectives: Vec<ObjectiveProgress>,
     pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateSnapshot {
+    pub id: u32,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub score: f32,
+    pub estimated_population: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthlyFinanceSnapshot {
+    pub fare_revenue: f64,
+    pub subsidy: f64,
+    pub maintenance: f64,
+    pub net: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -249,8 +283,9 @@ pub struct GameSnapshot {
     pub game_day: u64,
     pub game_month: u64,
     pub settlement: Option<SettlementState>,
-    pub candidates: Vec<SiteCandidate>,
+    pub candidates: Vec<CandidateSnapshot>,
     pub survey: SurveySummary,
+    pub finance: MonthlyFinanceSnapshot,
     pub stats: GameStats,
     pub buildings: Vec<Building>,
     pub stations: Vec<Station>,
@@ -281,6 +316,10 @@ pub struct GameState {
     pub settlement: Option<SettlementState>,
     pub stats: GameStats,
     pub last_finance_month: u64,
+    #[serde(skip)]
+    pub month_fare_revenue: f64,
+    #[serde(skip)]
+    pub month_completed_trips: u64,
     pub revision: u64,
     pub last_event: Option<String>,
 }
@@ -331,6 +370,8 @@ impl GameState {
             settlement: None,
             stats: GameStats::default(),
             last_finance_month: 0,
+            month_fare_revenue: 0.0,
+            month_completed_trips: 0,
             revision: 1,
             last_event: Some("地图生成完成，请选择初始聚落".to_owned()),
         })
@@ -343,6 +384,9 @@ impl GameState {
         let elapsed_minutes = self.elapsed_ms / 1_000;
         let game_hour = (elapsed_minutes % 24) as u32;
         let game_day = elapsed_minutes / 24;
+        let monthly_maintenance = self.monthly_maintenance();
+        let monthly_subsidy = self.config.economy.monthly_subsidy;
+        let monthly_net = self.month_fare_revenue + monthly_subsidy - monthly_maintenance;
         GameSnapshot {
             version: 3,
             seed: self.seed,
@@ -360,11 +404,29 @@ impl GameState {
             game_day,
             game_month: game_day / GAME_MONTH_DAYS,
             settlement: self.settlement.clone(),
-            candidates: self.world.candidates.clone(),
+            candidates: self
+                .world
+                .candidates
+                .iter()
+                .map(|candidate| CandidateSnapshot {
+                    id: candidate.id,
+                    x_m: candidate.x_m,
+                    y_m: candidate.y_m,
+                    score: candidate.score,
+                    estimated_population: estimate_settlement_population(candidate.score),
+                    label: candidate.label.clone(),
+                })
+                .collect(),
             survey: SurveySummary {
                 surveyed_cells,
                 total_cells,
                 coverage: surveyed_cells as f64 / total_cells.max(1) as f64,
+            },
+            finance: MonthlyFinanceSnapshot {
+                fare_revenue: self.month_fare_revenue,
+                subsidy: monthly_subsidy,
+                maintenance: monthly_maintenance,
+                net: monthly_net,
             },
             stats: self.stats.clone(),
             buildings: self.city.buildings.clone(),
@@ -404,8 +466,14 @@ impl GameState {
             .map_err(|_| GameError::InvalidSite)?
             .clone();
         let day = self.elapsed_ms / GAME_DAY_MS;
-        self.city =
-            CityState::initialize(&self.world, candidate.x_m, candidate.y_m, self.seed, day);
+        self.city = CityState::initialize(
+            &self.world,
+            candidate.x_m,
+            candidate.y_m,
+            estimate_settlement_population(candidate.score),
+            self.seed,
+            day,
+        );
         self.settlement = Some(SettlementState {
             site_id,
             label: candidate.label.clone(),
@@ -517,6 +585,8 @@ impl GameState {
             }
         });
         Ok(StationQuote {
+            mode: "build".to_owned(),
+            station_id: None,
             name: plan.name,
             x_m: plan.x_m,
             y_m: plan.y_m,
@@ -579,6 +649,197 @@ impl GameState {
             displaced_residents: demolition.residents,
             displaced_jobs: demolition.jobs,
         })
+    }
+
+    pub fn preview_station_upgrade(
+        &self,
+        station_id: u32,
+        request: &StationPlanRequest,
+    ) -> Result<StationQuote, GameError> {
+        let (_, quote, _) = self.plan_station_upgrade(station_id, request)?;
+        Ok(quote)
+    }
+
+    pub fn upgrade_station(
+        &mut self,
+        station_id: u32,
+        request: &StationPlanRequest,
+    ) -> Result<StationOutcome, GameError> {
+        let (plan, quote, demolition) = self.plan_station_upgrade(station_id, request)?;
+        if !plan.valid {
+            return Err(GameError::InvalidConstruction(
+                plan.reason.unwrap_or_else(|| "车站升级方案无效".to_owned()),
+            ));
+        }
+        if !quote.affordable {
+            return Err(GameError::InsufficientFunds {
+                required: quote.total_cost,
+                available: self.money,
+            });
+        }
+        let existing_node_id = self
+            .infrastructure
+            .station(station_id)
+            .map(|station| station.node_id)
+            .ok_or_else(|| GameError::InvalidConstruction("车站不存在".to_owned()))?;
+        self.apply_demolition(&demolition);
+        self.spend(quote.total_cost)?;
+        let station = self
+            .infrastructure
+            .station_mut(station_id)
+            .ok_or_else(|| GameError::InvalidConstruction("车站不存在".to_owned()))?;
+        station.form = plan.form;
+        station.template_id = plan.template_id.clone();
+        station.platform_length_cars = plan.platform_length_cars;
+        station.line_capacity = plan.line_capacity;
+        station.platform_groups = plan.platform_groups.clone();
+        station.total_tracks = plan.total_tracks;
+        station.terminal = plan.terminal;
+        self.infrastructure.reassign_station_tracks(station_id);
+        self.sync_stats();
+        self.last_event = Some(format!(
+            "车站“{}”升级完成：{} 股道，可接入 {} 条线路，站台 {} 节",
+            quote.name, plan.total_tracks, plan.line_capacity, plan.platform_length_cars
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(StationOutcome {
+            station_id,
+            node_id: existing_node_id,
+            total_cost: quote.total_cost,
+            demolition_count: quote.demolition_count,
+            displaced_residents: quote.displaced_residents,
+            displaced_jobs: quote.displaced_jobs,
+        })
+    }
+
+    fn plan_station_upgrade(
+        &self,
+        station_id: u32,
+        request: &StationPlanRequest,
+    ) -> Result<
+        (
+            StationEngineeringPlan,
+            StationQuote,
+            crate::city::DemolitionQuote,
+        ),
+        GameError,
+    > {
+        let existing = self
+            .infrastructure
+            .station(station_id)
+            .cloned()
+            .ok_or_else(|| GameError::InvalidConstruction(format!("车站 {station_id} 不存在")))?;
+        let upgrade_request = StationPlanRequest {
+            name: existing.name.clone(),
+            x_m: existing.x_m,
+            y_m: existing.y_m,
+            form: request.form,
+            template_id: request.template_id.clone(),
+            platform_length_cars: request.platform_length_cars,
+            line_capacity: request.line_capacity,
+        };
+        let mut plan =
+            self.infrastructure
+                .plan_station(&self.world, &self.config, &upgrade_request);
+
+        let serving_lines = existing.assigned_lines.len() as u8;
+        let required_platform = self
+            .operations
+            .lines
+            .iter()
+            .filter(|line| line.train_count > 0 && line.stop_station_ids.contains(&station_id))
+            .filter_map(|line| line.train_composition.map(|composition| composition.cars))
+            .max()
+            .unwrap_or(0);
+        let mut invalid_reason = None;
+        if request.line_capacity < serving_lines {
+            invalid_reason = Some(format!(
+                "已有 {serving_lines} 条线路停靠，接入线路数不能低于 {serving_lines}"
+            ));
+        } else if request.platform_length_cars < required_platform {
+            invalid_reason = Some(format!("现有列车需要至少 {required_platform} 节站台"));
+        } else if request.form != existing.form
+            && self.infrastructure.node_degree(existing.node_id) > 0
+        {
+            invalid_reason = Some("车站已接入轨道，不能更换站体形态".to_owned());
+        }
+        if let Some(reason) = invalid_reason {
+            plan.valid = false;
+            plan.reason = Some(reason);
+            plan.engineering_cost = 0.0;
+        }
+
+        let old_cost = self
+            .config
+            .station_templates
+            .get(&existing.template_id)
+            .map(|template| {
+                station_cost(
+                    &self.config,
+                    template,
+                    existing.platform_length_cars,
+                    existing.line_capacity,
+                )
+            })
+            .unwrap_or(0.0);
+        let new_cost = self
+            .config
+            .station_templates
+            .get(&request.template_id)
+            .map(|template| {
+                station_cost(
+                    &self.config,
+                    template,
+                    request.platform_length_cars,
+                    request.line_capacity,
+                )
+            })
+            .unwrap_or(0.0);
+        let engineering_cost = if plan.valid {
+            (new_cost - old_cost).max(0.0)
+        } else {
+            0.0
+        };
+        let demolition = if plan.valid {
+            self.city.demolition_quote(
+                &self.world,
+                std::slice::from_ref(&plan.footprint),
+                self.config.construction.demolition_compensation_multiplier,
+            )
+        } else {
+            Default::default()
+        };
+        let total_cost = engineering_cost + demolition.cost;
+        let affordable = self.can_afford(total_cost);
+        let reason = plan.reason.clone().or_else(|| {
+            if !affordable {
+                Some("资金不足".to_owned())
+            } else {
+                None
+            }
+        });
+        let quote = StationQuote {
+            mode: "upgrade".to_owned(),
+            station_id: Some(station_id),
+            name: existing.name,
+            x_m: existing.x_m,
+            y_m: existing.y_m,
+            form: request.form,
+            template_id: request.template_id.clone(),
+            platform_length_cars: request.platform_length_cars,
+            line_capacity: request.line_capacity,
+            valid: plan.valid,
+            reason,
+            engineering_cost,
+            demolition_cost: demolition.cost,
+            demolition_count: demolition.building_ids.len() as u32,
+            displaced_residents: demolition.residents,
+            displaced_jobs: demolition.jobs,
+            total_cost,
+            affordable,
+            footprint_radius_m: plan.footprint.radius_m,
+        };
+        Ok((plan, quote, demolition))
     }
 
     pub fn preview_track(&self, request: &TrackPlanRequest) -> Result<TrackQuote, GameError> {
@@ -745,7 +1006,7 @@ impl GameState {
         if self.infrastructure.node(node_id).is_none() {
             return Err(GameError::UnknownNode(node_id));
         }
-        if self.infrastructure.node_degree(node_id) > 1 {
+        if self.infrastructure.node_degree(node_id) > 0 {
             return Err(GameError::NodeHeadingLocked);
         }
         let radians = heading_degrees.to_radians();
@@ -926,6 +1187,146 @@ impl GameState {
         Ok(())
     }
 
+    pub fn remove_station(&mut self, station_id: u32) -> Result<DemolitionOutcome, GameError> {
+        let station = self
+            .infrastructure
+            .station(station_id)
+            .cloned()
+            .ok_or_else(|| GameError::InvalidConstruction(format!("车站 {station_id} 不存在")))?;
+        let node_id = station.node_id;
+        self.operations.remove_station_waypoints(station_id);
+        let removed_edges = self.remove_edges_for_node(node_id);
+        self.infrastructure.remove_station(station_id);
+        self.infrastructure.remove_node(node_id);
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
+        let base_cost = self.config.construction.station_base_cost
+            + self.config.construction.platform_car_cost * station.platform_length_cars as f64
+            + self.config.construction.line_capacity_unit_cost
+                * station.line_capacity.saturating_sub(1) as f64;
+        let refund = self.apply_refund(base_cost * 0.35);
+        self.sync_stats();
+        self.last_event = Some(format!(
+            "已拆除车站“{}”，返还 ¥{:.1}M",
+            station.name,
+            refund / 1_000_000.0
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(DemolitionOutcome {
+            target_kind: "station".to_owned(),
+            target_id: station_id,
+            removed_edges,
+            refund,
+        })
+    }
+
+    pub fn remove_track_edge(&mut self, edge_id: u32) -> Result<DemolitionOutcome, GameError> {
+        let edge = self
+            .infrastructure
+            .remove_edge(edge_id)
+            .ok_or_else(|| GameError::InvalidConstruction(format!("轨道段 {edge_id} 不存在")))?;
+        self.infrastructure.prune_free_nodes();
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
+        let refund = self.apply_refund(edge.cost * 0.25);
+        self.sync_stats();
+        self.last_event = Some(format!(
+            "已拆除轨道段 #{edge_id}，返还 ¥{:.1}M",
+            refund / 1_000_000.0
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(DemolitionOutcome {
+            target_kind: "edge".to_owned(),
+            target_id: edge_id,
+            removed_edges: vec![edge_id],
+            refund,
+        })
+    }
+
+    pub fn remove_track_node(&mut self, node_id: u32) -> Result<DemolitionOutcome, GameError> {
+        let node = self
+            .infrastructure
+            .node(node_id)
+            .cloned()
+            .ok_or(GameError::UnknownNode(node_id))?;
+        if node.station_id.is_some() {
+            return Err(GameError::InvalidConstruction(
+                "这是车站节点，请拆除整座车站".to_owned(),
+            ));
+        }
+        let removed_edges = self.edge_ids_for_node(node_id);
+        let removed_cost: f64 = removed_edges
+            .iter()
+            .filter_map(|edge_id| self.infrastructure.edge(*edge_id))
+            .map(|edge| edge.cost)
+            .sum();
+        for edge_id in &removed_edges {
+            self.infrastructure.remove_edge(*edge_id);
+        }
+        self.infrastructure.remove_node(node_id);
+        self.infrastructure.prune_free_nodes();
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
+        let refund =
+            self.apply_refund(self.config.construction.node_cost * 0.25 + removed_cost * 0.25);
+        self.sync_stats();
+        self.last_event = Some(format!(
+            "已拆除轨道节点 #{node_id}，返还 ¥{:.1}M",
+            refund / 1_000_000.0
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(DemolitionOutcome {
+            target_kind: "node".to_owned(),
+            target_id: node_id,
+            removed_edges,
+            refund,
+        })
+    }
+
+    pub fn delete_line(&mut self, line_id: u32) -> Result<DemolitionOutcome, GameError> {
+        if self.operations.line(line_id).is_none() {
+            return Err(GameError::Operation(
+                crate::operations::OperationError::UnknownLine(line_id),
+            ));
+        }
+        self.operations
+            .delete_line(line_id, &mut self.infrastructure);
+        self.sync_stats();
+        self.last_event = Some(format!("已删除线路 #{line_id}"));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(DemolitionOutcome {
+            target_kind: "line".to_owned(),
+            target_id: line_id,
+            removed_edges: Vec::new(),
+            refund: 0.0,
+        })
+    }
+
+    fn edge_ids_for_node(&self, node_id: u32) -> Vec<u32> {
+        self.infrastructure
+            .edges
+            .iter()
+            .filter(|edge| edge.from_node_id == node_id || edge.to_node_id == node_id)
+            .map(|edge| edge.id)
+            .collect()
+    }
+
+    fn remove_edges_for_node(&mut self, node_id: u32) -> Vec<u32> {
+        let edge_ids = self.edge_ids_for_node(node_id);
+        for edge_id in &edge_ids {
+            self.infrastructure.remove_edge(*edge_id);
+        }
+        edge_ids
+    }
+
+    fn apply_refund(&mut self, amount: f64) -> f64 {
+        let amount = amount.max(0.0).round();
+        if self.budget_mode == BudgetMode::Budget {
+            self.money += amount;
+        }
+        amount
+    }
+
     pub fn advance_ms(&mut self, delta_ms: u64) -> bool {
         let clamped = delta_ms.min(10_000);
         self.accumulator_ms = self.accumulator_ms.saturating_add(clamped);
@@ -947,16 +1348,34 @@ impl GameState {
         let game_month = game_day / GAME_MONTH_DAYS;
         if game_month > self.last_finance_month {
             self.last_finance_month = game_month;
+            let subsidy = self.config.economy.monthly_subsidy;
+            let maintenance = self.monthly_maintenance();
+            let fare = self.month_fare_revenue;
+            let net = fare + subsidy - maintenance;
             if self.budget_mode == BudgetMode::Budget {
-                let subsidy = self.config.economy.monthly_subsidy;
-                self.money += subsidy;
-                self.last_event = Some(format!(
-                    "第 {} 月结算：城市补贴 ¥{:.2}M 已到账",
-                    game_month,
-                    subsidy / 1_000_000.0
-                ));
-                self.revision = self.revision.wrapping_add(1);
+                self.money += net;
             }
+            let net_text = if net >= 0.0 {
+                format!("+¥{:.2}M", net / 1_000_000.0)
+            } else {
+                format!("-¥{:.2}M", -net / 1_000_000.0)
+            };
+            self.last_event = Some(format!(
+                "第 {} 月结算：票款 +¥{:.2}M，补贴 +¥{:.2}M，维护 -¥{:.2}M，净额 {}{}",
+                game_month,
+                fare / 1_000_000.0,
+                subsidy / 1_000_000.0,
+                maintenance / 1_000_000.0,
+                net_text,
+                if self.budget_mode == BudgetMode::Unlimited {
+                    "（无限资金）"
+                } else {
+                    ""
+                }
+            ));
+            self.month_fare_revenue = 0.0;
+            self.month_completed_trips = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
         if game_day > self.city.last_growth_day {
             self.growth_step(game_day);
@@ -971,8 +1390,14 @@ impl GameState {
             self.elapsed_ms,
         );
         if report.fare_revenue > 0.0 {
-            self.money += report.fare_revenue;
+            if self.budget_mode == BudgetMode::Budget {
+                self.money += report.fare_revenue;
+            }
+            self.month_fare_revenue += report.fare_revenue;
         }
+        self.month_completed_trips = self
+            .month_completed_trips
+            .saturating_add(report.completed_trips as u64);
         self.sync_stats();
         if report.completed_trips > 0 || report.new_passengers > 0 {
             if report.completed_trips > 0 {
@@ -1175,6 +1600,28 @@ impl GameState {
         self.city.apply_demolition(quote);
     }
 
+    fn monthly_maintenance(&self) -> f64 {
+        let station_cost =
+            self.infrastructure.stations.len() as f64 * STATION_MAINTENANCE_PER_MONTH;
+        let track_km: f64 = self
+            .infrastructure
+            .edges
+            .iter()
+            .map(|edge| edge.length_m)
+            .sum::<f64>()
+            / 1_000.0;
+        let train_cars: f64 = self
+            .operations
+            .trains
+            .iter()
+            .map(|train| train.composition.cars as f64)
+            .sum();
+        (station_cost
+            + track_km * TRACK_MAINTENANCE_PER_KM_MONTH
+            + train_cars * TRAIN_MAINTENANCE_PER_CAR_MONTH)
+            .round()
+    }
+
     fn sync_stats(&mut self) {
         let summary: CitySummary = self.city.summary();
         self.stats.population = summary.population;
@@ -1243,6 +1690,8 @@ mod tests {
             target_y_m,
             target_node_id,
             requested_mode,
+            start_heading_override_rad: None,
+            end_heading_override_rad: None,
         }
     }
 
@@ -1281,7 +1730,7 @@ mod tests {
             .expect("应存在能建地面站的候选聚落");
         state.settle(site_id).unwrap();
         let site = state.settlement.clone().unwrap();
-        assert!(state.city.buildings.len() >= 20);
+        assert!(state.city.buildings.len() >= 10);
         assert_eq!(
             state.snapshot().stats.population,
             state.city.summary().population
@@ -1417,6 +1866,11 @@ mod tests {
             .heading_rad
             .is_some());
         assert!(state.snapshot().track_edges.len() == 1);
+        let removal = state.remove_track_edge(outcome.edge_id).unwrap();
+        assert_eq!(removal.target_kind, "edge");
+        assert!(state.infrastructure.edges.is_empty());
+        assert!(state.infrastructure.nodes.is_empty());
+        assert!(state.snapshot().track_edges.is_empty());
     }
 
     #[test]
@@ -1653,6 +2107,15 @@ mod tests {
         );
         assert!(state.stats.completed_trips > 0);
         assert!(state.operations.passengers.len() <= 1_200);
+
+        state.remove_station(first.station_id).unwrap();
+        assert!(state.infrastructure.station(first.station_id).is_none());
+        assert!(state
+            .infrastructure
+            .edges
+            .iter()
+            .all(|edge| edge.from_node_id != first.node_id && edge.to_node_id != first.node_id));
+        assert!(state.operations.trains.is_empty());
     }
 
     #[test]
@@ -1707,5 +2170,128 @@ mod tests {
                 .len(),
             1
         );
+        state
+            .upgrade_station(
+                station.station_id,
+                &station_request(
+                    "短站台",
+                    candidate.x_m,
+                    candidate.y_m,
+                    StationForm::Ground,
+                    "twinIsland4",
+                    8,
+                    6,
+                ),
+            )
+            .unwrap();
+        let upgraded = state.infrastructure.station(station.station_id).unwrap();
+        assert_eq!(upgraded.line_capacity, 6);
+        assert_eq!(upgraded.platform_length_cars, 8);
+        assert_eq!(upgraded.total_tracks, 4);
+        assert_eq!(upgraded.assigned_lines.len(), 1);
+    }
+
+    #[test]
+    fn monthly_settlement_applies_subsidy_and_maintenance() {
+        let mut state = GameState::new(105, "local", "budget", "sandbox").unwrap();
+        let candidate = state
+            .world
+            .candidates
+            .iter()
+            .find(|candidate| {
+                state
+                    .preview_station(&station_request(
+                        "月度站",
+                        candidate.x_m,
+                        candidate.y_m,
+                        StationForm::Ground,
+                        "side2",
+                        4,
+                        2,
+                    ))
+                    .is_ok_and(|quote| quote.valid)
+            })
+            .unwrap()
+            .clone();
+        state.settle(candidate.id).unwrap();
+        state
+            .build_station(&station_request(
+                "月度站",
+                candidate.x_m,
+                candidate.y_m,
+                StationForm::Ground,
+                "side2",
+                4,
+                2,
+            ))
+            .unwrap();
+        let before_month = state.money;
+        for _ in 0..72 {
+            state.advance_ms(10_000);
+        }
+        let expected_net = state.config.economy.monthly_subsidy - state.monthly_maintenance();
+        assert!((state.money - before_month - expected_net).abs() < 1.0);
+        assert_eq!(state.snapshot().finance.maintenance, 30_000.0);
+        assert_eq!(state.snapshot().finance.subsidy, 100_000.0);
+    }
+
+    #[test]
+    fn right_angle_t_connection_override_is_accepted() {
+        let config = GameConfig::load_embedded().unwrap();
+        let preset = config.map_presets.get("local").unwrap();
+        let world = World::generate(211, "local", preset, &config);
+        let mut infrastructure = InfrastructureState::default();
+        let center = (world.width_m * 0.5) as f32;
+        let from =
+            infrastructure.create_free_node(world.width_m * 0.5, world.width_m * 0.5, Some(0.0));
+        let east = infrastructure.create_free_node(
+            world.width_m * 0.5 + 800.0,
+            world.width_m * 0.5,
+            Some(0.0),
+        );
+        infrastructure.edges.push(TrackEdge {
+            id: 1,
+            from_node_id: from,
+            to_node_id: east,
+            requested_mode: StructureMode::Ground,
+            resolved_mode: StructureMode::Ground,
+            control1: Point::new(world.width_m * 0.5 + 260.0, world.width_m * 0.5),
+            control2: Point::new(world.width_m * 0.5 + 540.0, world.width_m * 0.5),
+            length_m: 800.0,
+            cost: 0.0,
+            pier_count: 0,
+            piers: Vec::new(),
+            direction: EdgeDirection::Bidirectional,
+            priority: 0,
+        });
+        let south_heading = -std::f64::consts::FRAC_PI_2;
+        let target = (0..24)
+            .find_map(|step| {
+                let angle = -std::f64::consts::FRAC_PI_2 + step as f64 * 0.2;
+                let x = world.width_m * 0.5 + angle.cos() * 900.0;
+                let y = world.width_m * 0.5 + angle.sin() * 900.0;
+                let (cell_x, cell_y) = world.world_to_cell(x, y)?;
+                (world.water_at(cell_x, cell_y) == WaterKind::None).then_some((x, y))
+            })
+            .expect("应存在相邻陆地测试点");
+        let request = TrackPlanRequest {
+            from_node_id: from,
+            target_x_m: target.0,
+            target_y_m: target.1,
+            target_node_id: None,
+            requested_mode: StructureMode::Auto,
+            start_heading_override_rad: Some(south_heading),
+            end_heading_override_rad: None,
+        };
+        let plan = infrastructure.plan_track(&world, &config, &request);
+        assert!((plan.start_heading_rad - south_heading).abs() < 1e-6);
+        assert!(
+            !plan
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("T 形换乘")),
+            "应允许 90° T 形接入"
+        );
+        let _ = center;
     }
 }

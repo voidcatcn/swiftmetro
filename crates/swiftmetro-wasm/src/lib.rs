@@ -131,6 +131,33 @@ impl SwiftMetroGame {
         serde_json::to_string(&outcome).map_err(js_error)
     }
 
+    pub fn station_upgrade_quote_json(
+        &self,
+        station_id: u32,
+        input_json: &str,
+    ) -> Result<String, JsValue> {
+        let request = station_request(0.0, 0.0, input_json)?;
+        let quote = self
+            .inner
+            .preview_station_upgrade(station_id, &request)
+            .map_err(js_error)?;
+        serde_json::to_string(&quote).map_err(js_error)
+    }
+
+    pub fn upgrade_station_json(
+        &mut self,
+        station_id: u32,
+        input_json: &str,
+    ) -> Result<String, JsValue> {
+        let request = station_request(0.0, 0.0, input_json)?;
+        let outcome = self
+            .inner
+            .upgrade_station(station_id, &request)
+            .map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn track_quote_json(
         &self,
         from_node_id: u32,
@@ -138,6 +165,8 @@ impl SwiftMetroGame {
         target_y_m: f64,
         target_node_id: u32,
         mode: &str,
+        start_heading_degrees: f64,
+        end_heading_degrees: f64,
     ) -> Result<String, JsValue> {
         let mode = StructureMode::parse(mode).ok_or_else(|| js_error("未知轨道结构形式"))?;
         let request = TrackPlanRequest {
@@ -146,11 +175,18 @@ impl SwiftMetroGame {
             target_y_m,
             target_node_id: (target_node_id != 0).then_some(target_node_id),
             requested_mode: mode,
+            start_heading_override_rad: start_heading_degrees
+                .is_finite()
+                .then(|| start_heading_degrees.to_radians()),
+            end_heading_override_rad: end_heading_degrees
+                .is_finite()
+                .then(|| end_heading_degrees.to_radians()),
         };
         let quote = self.inner.preview_track(&request).map_err(js_error)?;
         serde_json::to_string(&quote).map_err(js_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_track_json(
         &mut self,
         from_node_id: u32,
@@ -158,6 +194,8 @@ impl SwiftMetroGame {
         target_y_m: f64,
         target_node_id: u32,
         mode: &str,
+        start_heading_degrees: f64,
+        end_heading_degrees: f64,
     ) -> Result<String, JsValue> {
         let mode = StructureMode::parse(mode).ok_or_else(|| js_error("未知轨道结构形式"))?;
         let request = TrackPlanRequest {
@@ -166,6 +204,12 @@ impl SwiftMetroGame {
             target_y_m,
             target_node_id: (target_node_id != 0).then_some(target_node_id),
             requested_mode: mode,
+            start_heading_override_rad: start_heading_degrees
+                .is_finite()
+                .then(|| start_heading_degrees.to_radians()),
+            end_heading_override_rad: end_heading_degrees
+                .is_finite()
+                .then(|| end_heading_degrees.to_radians()),
         };
         let outcome = self.inner.build_track(&request).map_err(js_error)?;
         serde_json::to_string(&outcome).map_err(js_error)
@@ -252,6 +296,26 @@ impl SwiftMetroGame {
         self.inner
             .set_edge_priority(edge_id, priority)
             .map_err(js_error)
+    }
+
+    pub fn remove_station_json(&mut self, station_id: u32) -> Result<String, JsValue> {
+        let outcome = self.inner.remove_station(station_id).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn remove_track_edge_json(&mut self, edge_id: u32) -> Result<String, JsValue> {
+        let outcome = self.inner.remove_track_edge(edge_id).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn remove_track_node_json(&mut self, node_id: u32) -> Result<String, JsValue> {
+        let outcome = self.inner.remove_track_node(node_id).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn delete_line_json(&mut self, line_id: u32) -> Result<String, JsValue> {
+        let outcome = self.inner.delete_line(line_id).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
     }
 
     pub fn probe_cell_json(

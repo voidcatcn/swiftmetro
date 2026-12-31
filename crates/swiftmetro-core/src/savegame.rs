@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::config::GameConfig;
 use crate::state::GameState;
 
 pub const SAVE_FORMAT_VERSION: u32 = 1;
@@ -53,7 +54,11 @@ pub fn decode_game(bytes: &[u8]) -> Result<GameState, SaveError> {
     }
     let payload: OwnedSavePayload =
         bincode::deserialize(&bytes[12..]).map_err(|error| SaveError::Decode(error.to_string()))?;
-    Ok(payload.state)
+    let mut state = payload.state;
+    let live_config = GameConfig::load_embedded()
+        .map_err(|error| SaveError::Decode(format!("无法读取当前经济规则：{error}")))?;
+    state.config.economy = live_config.economy;
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -73,6 +78,74 @@ mod tests {
         ));
     }
 
+    #[derive(Serialize)]
+    struct LegacyPayload<'a> {
+        state: LegacyState<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyState<'a> {
+        config: &'a GameConfig,
+        seed: u64,
+        map_key: &'a str,
+        map_preset: &'a crate::config::MapPreset,
+        world: &'a crate::world::World,
+        city: &'a crate::city::CityState,
+        infrastructure: &'a crate::infrastructure::InfrastructureState,
+        operations: &'a crate::operations::OperationsState,
+        budget_mode: crate::state::BudgetMode,
+        goal_key: &'a str,
+        money: f64,
+        elapsed_ms: u64,
+        accumulator_ms: u64,
+        settlement: Option<&'a crate::state::SettlementState>,
+        stats: &'a crate::state::GameStats,
+        last_finance_month: u64,
+        revision: u64,
+        last_event: Option<&'a str>,
+    }
+
+    #[test]
+    fn legacy_v1_layout_without_derived_candidate_field_loads() {
+        let mut state = GameState::new(321, "local", "budget", "sandbox").unwrap();
+        let candidate = state.world.candidates[0].clone();
+        state.settle(candidate.id).unwrap();
+        state.config.economy.fare = 4.0;
+        state.config.economy.monthly_subsidy = 1_200_000.0;
+        let legacy = LegacyPayload {
+            state: LegacyState {
+                config: &state.config,
+                seed: state.seed,
+                map_key: &state.map_key,
+                map_preset: &state.map_preset,
+                world: &state.world,
+                city: &state.city,
+                infrastructure: &state.infrastructure,
+                operations: &state.operations,
+                budget_mode: state.budget_mode,
+                goal_key: &state.goal_key,
+                money: state.money,
+                elapsed_ms: state.elapsed_ms,
+                accumulator_ms: state.accumulator_ms,
+                settlement: state.settlement.as_ref(),
+                stats: &state.stats,
+                last_finance_month: state.last_finance_month,
+                revision: state.revision,
+                last_event: state.last_event.as_deref(),
+            },
+        };
+        let payload = bincode::serialize(&legacy).unwrap();
+        let mut bytes = Vec::with_capacity(12 + payload.len());
+        bytes.extend_from_slice(SAVE_MAGIC);
+        bytes.extend_from_slice(&SAVE_FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        let restored = decode_game(&bytes).unwrap();
+        assert_eq!(restored.seed, 321);
+        assert_eq!(restored.city.buildings.len(), state.city.buildings.len());
+        assert_eq!(restored.config.economy.fare, 8.0);
+        assert_eq!(restored.config.economy.monthly_subsidy, 100_000.0);
+    }
+
     #[test]
     fn save_roundtrip_preserves_world_and_construction() {
         let mut state = GameState::new(123, "local", "budget", "sandbox").unwrap();
@@ -81,6 +154,8 @@ mod tests {
         state
             .survey_circle(candidate.x_m, candidate.y_m, 600.0)
             .unwrap();
+        state.config.economy.fare = 4.0;
+        state.config.economy.monthly_subsidy = 1_200_000.0;
         let bytes = encode_game(&state).unwrap();
         let restored = decode_game(&bytes).unwrap();
         assert_eq!(restored.seed, state.seed);
@@ -91,5 +166,7 @@ mod tests {
             restored.snapshot().stats.population,
             state.snapshot().stats.population
         );
+        assert_eq!(restored.config.economy.fare, 8.0);
+        assert_eq!(restored.config.economy.monthly_subsidy, 100_000.0);
     }
 }

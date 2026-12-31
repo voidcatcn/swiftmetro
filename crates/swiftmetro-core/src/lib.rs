@@ -15,9 +15,10 @@ pub use infrastructure::{
     StationPlanRequest, StructureMode, TrackEdge, TrackNode, TrackPlanRequest,
 };
 pub use state::{
-    BudgetMode, GameError, GameSnapshot, GameState, GameStats, GoalSnapshot, ObjectiveProgress,
-    SettlementState, StationOutcome, StationQuote, SurveyOutcome, SurveyQuote, SurveySummary,
-    TrackOutcome, TrackQuote, GAME_DAY_MS, GAME_MONTH_DAYS,
+    BudgetMode, CandidateSnapshot, DemolitionOutcome, GameError, GameSnapshot, GameState,
+    GameStats, GoalSnapshot, ObjectiveProgress, SettlementState, StationOutcome, StationQuote,
+    SurveyOutcome, SurveyQuote, SurveySummary, TrackOutcome, TrackQuote, GAME_DAY_MS,
+    GAME_MONTH_DAYS,
 };
 pub use world::{SiteCandidate, SurfaceKind, WaterKind, World};
 

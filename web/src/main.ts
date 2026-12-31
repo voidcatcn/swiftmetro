@@ -8,7 +8,7 @@ import { Application, Container, Graphics, Sprite, Text, Texture } from "pixi.js
 
 type MapKey = "local" | "metro";
 type BudgetMode = "budget" | "unlimited";
-type ToolMode = "settle" | "station" | "track" | "line" | "survey" | "inspect" | "pan";
+type ToolMode = "settle" | "station" | "track" | "line" | "survey" | "inspect" | "demolish" | "pan";
 type StationForm = "ground" | "elevated" | "underground";
 type StructureMode = "auto" | "ground" | "elevated" | "tunnel";
 type ViewMode = "surface" | "geology";
@@ -165,8 +165,23 @@ interface SiteCandidate {
   xM: number;
   yM: number;
   score: number;
+  estimatedPopulation: number;
   label: string;
 }
+
+interface TrackAngleOption {
+  headingDegrees: number;
+  handleRadians: number;
+  offsetDegrees: number;
+  label: string;
+}
+
+interface DemolitionTarget {
+  kind: "station" | "node" | "edge";
+  id: number;
+  nodeId?: number;
+}
+
 
 interface SettlementState {
   siteId: number;
@@ -253,6 +268,8 @@ interface StratumInfo {
 }
 
 interface StationQuote {
+  mode: "build" | "upgrade";
+  stationId: number | null;
   name: string;
   xM: number;
   yM: number;
@@ -334,6 +351,11 @@ const byId = <T extends HTMLElement>(id: string): T => {
 };
 
 const canvasHost = byId<HTMLDivElement>("canvas-host");
+const mainMenu = byId<HTMLElement>("main-menu");
+const continueGameButton = byId<HTMLButtonElement>("continue-game-button");
+const continueSaveLabel = byId<HTMLElement>("continue-save-label");
+const menuNewGameButton = byId<HTMLButtonElement>("menu-new-game-button");
+const menuLoadGameButton = byId<HTMLButtonElement>("menu-load-game-button");
 const modal = byId<HTMLDivElement>("new-game-modal");
 const newGameForm = byId<HTMLFormElement>("new-game-form");
 const seedInput = byId<HTMLInputElement>("seed-input");
@@ -342,6 +364,10 @@ const startButton = newGameForm.querySelector<HTMLButtonElement>(".start-button"
 const candidateList = byId<HTMLDivElement>("candidate-list");
 const settlementPanel = byId<HTMLElement>("settlement-panel");
 const stationPanel = byId<HTMLElement>("station-panel");
+const stationSelection = byId<HTMLDivElement>("station-selection");
+const stationSelectionName = byId<HTMLElement>("station-selection-name");
+const cancelStationSelectionButton = byId<HTMLButtonElement>("cancel-station-selection");
+const applyStationUpgradeButton = byId<HTMLButtonElement>("apply-station-upgrade");
 const trackPanel = byId<HTMLElement>("track-panel");
 const stationFormSelect = byId<HTMLSelectElement>("station-form");
 const stationTemplateSelect = byId<HTMLSelectElement>("station-template");
@@ -352,8 +378,15 @@ const trackQuoteCard = byId<HTMLDivElement>("track-quote");
 const nodeHeadingBox = byId<HTMLDivElement>("node-heading-box");
 const nodeHeadingInput = byId<HTMLInputElement>("node-heading");
 const nodeHeadingLabel = byId<HTMLElement>("node-heading-label");
+const trackAngleBox = byId<HTMLDivElement>("track-angle-box");
+const trackAngleLabel = byId<HTMLElement>("track-angle-label");
+const trackAngleOptionsContainer = byId<HTMLDivElement>("track-angle-options");
+const trackTargetAngleBox = byId<HTMLDivElement>("track-target-angle-box");
+const trackTargetAngleLabel = byId<HTMLElement>("track-target-angle-label");
+const trackTargetAngleOptionsContainer = byId<HTMLDivElement>("track-target-angle-options");
 const surveyPanel = byId<HTMLElement>("survey-panel");
 const inspectPanel = byId<HTMLElement>("inspect-panel");
+const demolishPanel = byId<HTMLElement>("demolish-panel");
 const surveyRadiusInput = byId<HTMLInputElement>("survey-radius");
 const surveyRadiusLabel = byId<HTMLElement>("survey-radius-label");
 const surveyQuoteCard = byId<HTMLDivElement>("survey-quote");
@@ -375,6 +408,7 @@ const lineEditor = byId<HTMLDivElement>("line-editor");
 const lineColorDot = byId<HTMLElement>("line-color-dot");
 const lineEditorName = byId<HTMLElement>("line-editor-name");
 const clearLineButton = byId<HTMLButtonElement>("clear-line-button");
+const deleteLineButton = byId<HTMLButtonElement>("delete-line-button");
 const lineWaypointList = byId<HTMLOListElement>("line-waypoint-list");
 const undoLineWaypointButton = byId<HTMLButtonElement>("undo-line-waypoint");
 const lineLoopCheckbox = byId<HTMLInputElement>("line-loop-checkbox");
@@ -406,12 +440,20 @@ let simulationSpeed = 0;
 let surveyRadiusM = Number(surveyRadiusInput.value);
 let trackMode: StructureMode = "auto";
 let trackStartNodeId: number | null = null;
+let trackAngleOptions: TrackAngleOption[] = [];
+let selectedTrackHeadingDegrees: number | null = null;
+let trackTargetAngleOptions: TrackAngleOption[] = [];
+let trackTargetNodeId: number | null = null;
+let selectedTargetHeadingDegrees: number | null = null;
 let currentQuote: SurveyQuote | null = null;
 let currentStationQuote: StationQuote | null = null;
 let currentTrackQuote: TrackQuote | null = null;
 let currentProbe: ProbeCell | null = null;
 let selectedLineId: number | null = null;
+let selectedStationId: number | null = null;
 let selectedEdgeId: number | null = null;
+let lastRunningSpeed = 1;
+const keysDown = new Set<string>();
 let hoverWorld: { x: number; y: number } | null = null;
 let lastQuoteAt = 0;
 let lastStationQuoteAt = 0;
@@ -423,6 +465,7 @@ let lastRevision = -1;
 let toastTimer = 0;
 let currentSaveId: string | null = null;
 let currentSaveName = "我的城市";
+let latestSaveRecord: SaveRecord | null = null;
 let lastAutosaveAt = performance.now();
 let savingPromise: Promise<void> | null = null;
 let goalAnnounced = false;
@@ -536,17 +579,22 @@ function renderInfoPanels(): void {
   const showLine = activeTool === "line";
   const showSurvey = activeTool === "survey";
   const showInspect = activeTool === "inspect";
+  const showDemolish = activeTool === "demolish";
   stationPanel.hidden = !showStation;
   trackPanel.hidden = !showTrack;
   operationsPanel.hidden = !showLine;
   surveyPanel.hidden = !showSurvey;
   inspectPanel.hidden = !showInspect;
-  settlementPanel.hidden = showStation || showTrack || showLine || showSurvey || showInspect;
+  demolishPanel.hidden = !showDemolish;
+  settlementPanel.hidden =
+    showStation || showTrack || showLine || showSurvey || showInspect || showDemolish;
 
   if (showStation) {
+    renderStationSelectionState();
     updateStationQuoteCard();
   } else if (showTrack) {
     updateNodeHeadingControl();
+    updateTrackAngleUi();
     updateTrackQuoteCard();
   } else if (showLine) {
     renderOperationsPanel();
@@ -582,9 +630,9 @@ function renderCandidateList(candidates: SiteCandidate[]): void {
       <span class="candidate-number">${index + 1}</span>
       <span>
         <strong>${escapeHtml(candidate.label)}</strong>
-        <small>${(candidate.xM / 1000).toFixed(1)} km · ${(candidate.yM / 1000).toFixed(1)} km</small>
+        <small>${(candidate.xM / 1000).toFixed(1)} km · ${(candidate.yM / 1000).toFixed(1)} km · 预计 ${candidate.estimatedPopulation.toLocaleString("zh-CN")} 人</small>
       </span>
-      <span class="candidate-score">${Math.round(candidate.score * 100)}</span>
+      <span class="candidate-score">潜力 ${Math.round(candidate.score * 100)}</span>
     `;
     button.addEventListener("click", () => applySettlement(candidate.id));
     candidateList.append(button);
@@ -924,6 +972,16 @@ function redrawOverlay(): void {
     }
   }
 
+  const routedNodeIds = new Set<number>();
+  for (const line of snapshot.lines) {
+    if (line.valid) {
+      for (const nodeId of line.routeNodes) {
+        routedNodeIds.add(nodeId);
+      }
+    }
+  }
+  const demolitionTarget =
+    activeTool === "demolish" && hoverWorld ? findDemolitionTarget(hoverWorld) : null;
   const degree = new Map<number, number>();
   for (const edge of snapshot.trackEdges) {
     degree.set(edge.fromNodeId, (degree.get(edge.fromNodeId) ?? 0) + 1);
@@ -933,6 +991,9 @@ function redrawOverlay(): void {
     const station = node.stationId === null
       ? undefined
       : snapshot.stations.find((candidate) => candidate.id === node.stationId);
+    if (!station && routedNodeIds.has(node.id) && activeTool !== "track") {
+      continue;
+    }
     if (station) {
       const formColour =
         station.form === "ground" ? 0x1e7f78 : station.form === "elevated" ? 0xd08936 : 0x625987;
@@ -967,6 +1028,70 @@ function redrawOverlay(): void {
       overlayGraphics
         .circle(node.xM, node.yM, 290)
         .stroke({ color: 0xe2553f, width: 42, alpha: 0.94 });
+    }
+  }
+
+  if (activeTool === "track" && trackStartNodeId !== null && trackAngleOptions.length > 0) {
+    const sourceNode = snapshot.trackNodes.find((node) => node.id === trackStartNodeId);
+    if (sourceNode) {
+      drawAngleHandles(
+        sourceNode,
+        trackAngleOptions,
+        selectedTrackHeadingDegrees,
+        0x19736d,
+      );
+    }
+  }
+  if (
+    activeTool === "track" &&
+    trackTargetNodeId !== null &&
+    trackTargetAngleOptions.length > 0
+  ) {
+    const targetNode = snapshot.trackNodes.find((node) => node.id === trackTargetNodeId);
+    if (targetNode) {
+      drawAngleHandles(
+        targetNode,
+        trackTargetAngleOptions,
+        selectedTargetHeadingDegrees,
+        0xc9412f,
+      );
+    }
+  }
+
+  if (activeTool === "station") {
+    const station =
+      selectedStationId !== null
+        ? snapshot.stations.find((candidate) => candidate.id === selectedStationId)
+        : hoverWorld
+          ? findNearestStation(hoverWorld)
+          : null;
+    if (station) {
+      const node = snapshot.trackNodes.find((candidate) => candidate.id === station.nodeId);
+      if (node) {
+        overlayGraphics
+          .circle(node.xM, node.yM, 330)
+          .stroke({ color: 0x19736d, width: 54, alpha: 0.94 });
+      }
+    }
+  }
+
+  if (demolitionTarget) {
+    if (demolitionTarget.kind === "edge") {
+      const edge = snapshot.trackEdges.find((candidate) => candidate.id === demolitionTarget.id);
+      const points = edge ? edgeCurve(edge) : null;
+      if (points) {
+        strokePolyline(overlayGraphics, points, 0xf8f4e9, 126, 0.7);
+        strokePolyline(overlayGraphics, points, 0xc9412f, 56, 0.96);
+      }
+    } else {
+      const node = snapshot.trackNodes.find(
+        (candidate) => candidate.id === demolitionTarget.nodeId,
+      );
+      if (node) {
+        overlayGraphics
+          .circle(node.xM, node.yM, 330)
+          .stroke({ color: 0xc9412f, width: 58, alpha: 0.94 });
+      }
     }
   }
 
@@ -1128,8 +1253,22 @@ function applyCamera(): void {
   if (!worldLayer) {
     return;
   }
+  if (snapshot) {
+    const mapPixels = snapshot.widthMeters * camera.scale;
+    const visibleMargin = 140;
+    camera.x = Math.min(
+      window.innerWidth - visibleMargin,
+      Math.max(visibleMargin - mapPixels, camera.x),
+    );
+    camera.y = Math.min(
+      window.innerHeight - visibleMargin,
+      Math.max(visibleMargin - mapPixels, camera.y),
+    );
+  }
   worldLayer.position.set(camera.x, camera.y);
   worldLayer.scale.set(camera.scale);
+  canvasHost.dataset.cameraX = String(Math.round(camera.x));
+  canvasHost.dataset.cameraY = String(Math.round(camera.y));
 }
 
 function fitMap(): void {
@@ -1165,20 +1304,43 @@ function setTerrainPixels(pixels: Uint8Array): void {
     return;
   }
   const size = snapshot.gridSize;
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const context = canvas.getContext("2d");
-  if (!context) {
+  const sourceCanvas = document.createElement("canvas");
+  sourceCanvas.width = size;
+  sourceCanvas.height = size;
+  const sourceContext = sourceCanvas.getContext("2d");
+  if (!sourceContext) {
     throw new Error("浏览器无法创建 2D 画布");
   }
-  context.putImageData(new ImageData(new Uint8ClampedArray(pixels), size, size), 0, 0);
-  const texture = Texture.from(canvas);
+  sourceContext.putImageData(
+    new ImageData(new Uint8ClampedArray(pixels), size, size),
+    0,
+    0,
+  );
+
+  const outputSize = Math.min(2048, Math.max(1024, size * 3));
+  const smoothCanvas = document.createElement("canvas");
+  smoothCanvas.width = outputSize;
+  smoothCanvas.height = outputSize;
+  const smoothContext = smoothCanvas.getContext("2d");
+  if (!smoothContext) {
+    throw new Error("浏览器无法创建平滑地形画布");
+  }
+  smoothContext.imageSmoothingEnabled = true;
+  smoothContext.imageSmoothingQuality = "high";
+  smoothContext.drawImage(sourceCanvas, 0, 0, outputSize, outputSize);
+
+  const texture = Texture.from(smoothCanvas);
+  texture.source.scaleMode = "linear";
+  texture.source.autoGenerateMipmaps = true;
+  const previousTexture = mapSprite?.texture;
   if (!mapSprite) {
     mapSprite = new Sprite(texture);
     terrainLayer.addChild(mapSprite);
   } else {
     mapSprite.texture = texture;
+  }
+  if (previousTexture && previousTexture !== texture) {
+    previousTexture.destroy(true);
   }
   mapSprite.position.set(0, 0);
   mapSprite.width = snapshot.widthMeters;
@@ -1208,11 +1370,25 @@ function syncToolButtons(): void {
 
 function setTool(tool: ToolMode): void {
   activeTool = tool;
+  if (tool === "line") {
+    ensureLineForEditing();
+  }
   currentQuote = null;
   currentStationQuote = null;
   currentTrackQuote = null;
   if (tool !== "track") {
     trackStartNodeId = null;
+    trackAngleOptions = [];
+    selectedTrackHeadingDegrees = null;
+    trackTargetAngleOptions = [];
+    trackTargetNodeId = null;
+    selectedTargetHeadingDegrees = null;
+    updateTrackAngleUi();
+  }
+  if (tool !== "station") {
+    selectedStationId = null;
+    stationSelection.hidden = true;
+    applyStationUpgradeButton.hidden = true;
   }
   syncToolButtons();
   if (tool !== "inspect") {
@@ -1223,7 +1399,7 @@ function setTool(tool: ToolMode): void {
   redrawOverlay();
   if (tool === "survey") {
     updateSurveyQuoteCard();
-  } else if (tool === "station" && hoverWorld) {
+  } else if (tool === "station" && (selectedStationId !== null || hoverWorld)) {
     requestStationQuote(true);
   } else if (tool === "track" && hoverWorld && trackStartNodeId !== null) {
     requestTrackQuote(true);
@@ -1245,10 +1421,20 @@ function setView(view: ViewMode): void {
 }
 
 function setSpeed(speed: number): void {
+  if (speed > 0) {
+    lastRunningSpeed = speed;
+  }
   simulationSpeed = speed;
   document.querySelectorAll<HTMLButtonElement>("#speed-controls button").forEach((button) => {
     button.classList.toggle("active", Number(button.dataset.speed) === speed);
   });
+}
+
+function togglePause(): void {
+  if (!snapshot) {
+    return;
+  }
+  setSpeed(simulationSpeed === 0 ? lastRunningSpeed || 1 : 0);
 }
 
 function updateCursor(): void {
@@ -1381,6 +1567,7 @@ function onPointerMove(event: PointerEvent): void {
     activeTool === "station" ||
     activeTool === "track" ||
     activeTool === "line" ||
+    activeTool === "demolish" ||
     activeTool === "survey" ||
     activeTool === "settle"
   ) {
@@ -1424,7 +1611,14 @@ function onPointerDown(event: PointerEvent): void {
       applySettlement(nearest.id);
     }
   } else if (activeTool === "station") {
-    buildStationAtCursor();
+    const hitStation = findNearestStation(world);
+    if (hitStation) {
+      selectStationForUpgrade(hitStation.id);
+    } else if (selectedStationId !== null) {
+      clearStationSelection();
+    } else {
+      buildStationAtCursor();
+    }
   } else if (activeTool === "track") {
     performTrackClick();
   } else if (activeTool === "line") {
@@ -1436,6 +1630,8 @@ function onPointerDown(event: PointerEvent): void {
     renderEdgeControls();
     requestProbe(true);
     redrawOverlay();
+  } else if (activeTool === "demolish") {
+    demolishAtCursor();
   }
 }
 
@@ -1503,6 +1699,30 @@ async function readSaves(): Promise<SaveRecord[]> {
   return records.sort((a, b) => b.savedAt - a.savedAt);
 }
 
+function updateMainMenuContinue(records: SaveRecord[]): void {
+  latestSaveRecord = records[0] ?? null;
+  continueGameButton.disabled = latestSaveRecord === null;
+  continueSaveLabel.textContent = latestSaveRecord
+    ? `${latestSaveRecord.name} · 第 ${latestSaveRecord.gameDay + 1} 日`
+    : "暂无存档";
+}
+
+async function refreshMainMenu(): Promise<void> {
+  try {
+    updateMainMenuContinue(await readSaves());
+  } catch {
+    updateMainMenuContinue([]);
+  }
+}
+
+function showMainMenu(): void {
+  mainMenu.hidden = false;
+  void refreshMainMenu();
+}
+
+function hideMainMenu(): void {
+  mainMenu.hidden = true;
+}
 async function putSave(record: SaveRecord): Promise<void> {
   const database = await openSaveDb();
   const transaction = database.transaction(SAVE_STORE_NAME, "readwrite");
@@ -1569,6 +1789,9 @@ async function saveCurrentToSlot(createNew: boolean, silent = false): Promise<vo
       bytes,
     };
     await putSave(record);
+    latestSaveRecord = record;
+    continueGameButton.disabled = false;
+    continueSaveLabel.textContent = `${record.name} · 第 ${record.gameDay + 1} 日`;
     currentSaveId = id;
     currentSaveName = name;
     currentSaveNameInput.value = name;
@@ -1599,12 +1822,14 @@ async function loadSaveRecord(record: SaveRecord): Promise<void> {
     }
     game = loaded;
     snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+    hideMainMenu();
     surfacePixels = null;
     geologyPixels = null;
     currentQuote = null;
     currentStationQuote = null;
     currentTrackQuote = null;
     trackStartNodeId = null;
+    selectedStationId = null;
     selectedLineId = null;
     selectedEdgeId = null;
     currentProbe = null;
@@ -1615,6 +1840,7 @@ async function loadSaveRecord(record: SaveRecord): Promise<void> {
     trackMode = "auto";
     currentSaveId = record.id;
     currentSaveName = record.name;
+    latestSaveRecord = record;
     currentSaveNameInput.value = record.name;
     goalAnnounced = snapshot.goal.completed;
     document.querySelectorAll<HTMLButtonElement>("#view-controls button").forEach((button) => {
@@ -1639,6 +1865,7 @@ async function loadSaveRecord(record: SaveRecord): Promise<void> {
 async function renderSaveList(): Promise<void> {
   try {
     const records = await readSaves();
+    updateMainMenuContinue(records);
     saveList.replaceChildren();
     if (records.length === 0) {
       saveList.innerHTML = `<p class="muted">还没有本地存档。完成聚落选址后会自动创建。</p>`;
@@ -1823,12 +2050,14 @@ async function startNewGame(): Promise<void> {
     }
     game = nextGame;
     snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+    hideMainMenu();
     surfacePixels = null;
     geologyPixels = null;
     currentQuote = null;
     currentStationQuote = null;
     currentTrackQuote = null;
     trackStartNodeId = null;
+    selectedStationId = null;
     selectedLineId = null;
     selectedEdgeId = null;
     currentProbe = null;
@@ -1936,6 +2165,7 @@ function bindUi(): void {
   });
 
   newLineButton.addEventListener("click", createNewLine);
+  deleteLineButton.addEventListener("click", deleteSelectedLine);
   clearLineButton.addEventListener("click", () => {
     if (!game || selectedLineId === null) {
       return;
@@ -1977,6 +2207,8 @@ function bindUi(): void {
     }
   });
   applyLineServiceButton.addEventListener("click", applyLineService);
+  applyStationUpgradeButton.addEventListener("click", applyStationUpgrade);
+  cancelStationSelectionButton.addEventListener("click", clearStationSelection);
   edgeDirectionSelect.addEventListener("change", () => {
     if (!game || selectedEdgeId === null) {
       return;
@@ -2013,20 +2245,76 @@ function bindUi(): void {
     currentSaveName = currentSaveNameInput.value;
   });
   applyShareCodeButton.addEventListener("click", applyShareCode);
+  menuNewGameButton.addEventListener("click", openNewGameModal);
+  menuLoadGameButton.addEventListener("click", openSaveModal);
+  continueGameButton.addEventListener("click", () => {
+    if (latestSaveRecord) {
+      void loadSaveRecord(latestSaveRecord);
+    }
+  });
 
   window.addEventListener("resize", fitMap);
   window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("blur", () => keysDown.clear());
+  window.addEventListener("keyup", (event) => {
+    keysDown.delete(event.key.toLowerCase());
+  });
   window.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") {
+    const key = event.key.toLowerCase();
+    const target = event.target;
+    const typing =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLSelectElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
+    if (key === "escape") {
+      keysDown.clear();
+      if (!saveModal.hidden) {
+        closeSaveModal();
+      } else if (!modal.hidden) {
+        closeNewGameModal();
+      } else if (!mainMenu.hidden) {
+        return;
+      } else if (activeTool === "track" && trackStartNodeId !== null) {
+        cancelTrackDrawing();
+        showToast("已取消当前轨道起点");
+      } else if (activeTool !== "inspect" && activeTool !== "pan") {
+        setTool("inspect");
+      }
       return;
     }
-    if (!saveModal.hidden) {
-      closeSaveModal();
-    } else if (!modal.hidden) {
-      closeNewGameModal();
-    } else if (activeTool === "track" && trackStartNodeId !== null) {
-      cancelTrackDrawing();
-      showToast("已取消当前轨道起点");
+
+    if (typing) {
+      return;
+    }
+
+    if (!mainMenu.hidden || !modal.hidden || !saveModal.hidden || !snapshot) {
+      return;
+    }
+
+    if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) {
+      keysDown.add(key);
+      event.preventDefault();
+      return;
+    }
+
+    if (event.repeat) {
+      return;
+    }
+    if (key === " ") {
+      event.preventDefault();
+      togglePause();
+    } else if (key === "1") {
+      setSpeed(1);
+    } else if (key === "2") {
+      setSpeed(2);
+    } else if (key === "3") {
+      setSpeed(4);
+    } else if (key === "4") {
+      setSpeed(8);
+    } else if (key === "b") {
+      setTool("demolish");
     }
   });
 }
@@ -2076,6 +2364,27 @@ async function initPixi(): Promise<void> {
 function animate(now: number): void {
   const delta = Math.min(120, now - lastFrameAt);
   lastFrameAt = now;
+  if (
+    game &&
+    snapshot &&
+    mainMenu.hidden &&
+    modal.hidden &&
+    saveModal.hidden &&
+    keysDown.size > 0
+  ) {
+    const panSpeed = (560 * delta) / 1000 / Math.max(0.8, Math.min(1.5, camera.zoom));
+    let panX = 0;
+    let panY = 0;
+    if (keysDown.has("a") || keysDown.has("arrowleft")) panX += panSpeed;
+    if (keysDown.has("d") || keysDown.has("arrowright")) panX -= panSpeed;
+    if (keysDown.has("w") || keysDown.has("arrowup")) panY += panSpeed;
+    if (keysDown.has("s") || keysDown.has("arrowdown")) panY -= panSpeed;
+    if (panX !== 0 || panY !== 0) {
+      camera.x += panX;
+      camera.y += panY;
+      applyCamera();
+    }
+  }
   if (game && snapshot) {
     if (simulationSpeed > 0) {
       simulationCarry += delta * simulationSpeed;
@@ -2112,8 +2421,8 @@ async function bootstrap(): Promise<void> {
   bindUi();
   setSpeed(0);
   updateCursor();
-  statusMessage.textContent = `Rust 模拟内核 v${version} 已加载，请创建新城市`;
-  openNewGameModal();
+  statusMessage.textContent = `Rust 模拟内核 v${version} 已加载`;
+  showMainMenu();
   if (import.meta.env.PROD && "serviceWorker" in navigator) {
     void navigator.serviceWorker.register("./sw.js").catch(() => {
       // PWA offline shell is optional; the game still runs normally without registration.
@@ -2156,14 +2465,22 @@ function updateStationQuoteCard(): void {
     return;
   }
   const quote = currentStationQuote;
+  const upgrade = quote.mode === "upgrade";
   const bad = !quote.valid || !quote.affordable;
   stationQuoteCard.classList.toggle("bad", bad);
-  const status = quote.reason ?? "点击地图立即建成";
+  const status =
+    quote.reason ??
+    (upgrade
+      ? quote.totalCost > 0
+        ? "点击“应用升级”立即完成"
+        : "当前配置无需改动"
+      : "点击地图立即建成");
+  const templateLabel = rules.stationTemplates[quote.templateId]?.label ?? quote.templateId;
   stationQuoteCard.innerHTML = `
-    <span>${escapeHtml(quote.templateId)} · ${quote.lineCapacity} 条接入线 · ${quote.platformLengthCars} 节站台</span>
+    <span>${escapeHtml(templateLabel)} · ${quote.lineCapacity} 条接入线 · ${quote.platformLengthCars} 节站台</span>
     <strong>${formatMoney(quote.totalCost, false)}</strong>
     <div class="quote-grid">
-      <span>土建费用</span><strong>${formatMoney(quote.engineeringCost, false)}</strong>
+      <span>${upgrade ? "升级差额" : "土建费用"}</span><strong>${formatMoney(quote.engineeringCost, false)}</strong>
       <span>征地 ${quote.demolitionCount} 栋</span><strong>${formatMoney(quote.demolitionCost, false)}</strong>
       <span>站体占地</span><strong>${Math.round(quote.footprintRadiusM)} m 半径</strong>
       <span>搬迁居民/岗位</span><strong>${quote.displacedResidents} / ${quote.displacedJobs}</strong>
@@ -2207,6 +2524,10 @@ function updateNodeHeadingControl(): void {
     nodeHeadingBox.hidden = true;
     return;
   }
+  if (nodeDegree(node.id) > 0) {
+    nodeHeadingBox.hidden = true;
+    return;
+  }
   nodeHeadingBox.hidden = false;
   if (node.headingRad === null) {
     nodeHeadingLabel.textContent = "自动";
@@ -2228,8 +2549,88 @@ function modeLabel(mode: Exclude<StructureMode, "auto">): string {
 
 
 
+function renderStationSelectionState(): void {
+  const station =
+    selectedStationId === null
+      ? undefined
+      : snapshot?.stations.find((candidate) => candidate.id === selectedStationId);
+  stationSelection.hidden = !station;
+  applyStationUpgradeButton.hidden = !station;
+  if (station) {
+    stationSelectionName.textContent = `正在升级：${station.name}`;
+  }
+}
+
+function findNearestStation(point: TrackPoint, maxDistanceM = 380): Station | null {
+  if (!snapshot) {
+    return null;
+  }
+  let nearest: Station | null = null;
+  let nearestDistance = maxDistanceM;
+  for (const station of snapshot.stations) {
+    const node = snapshot.trackNodes.find((candidate) => candidate.id === station.nodeId);
+    if (!node) {
+      continue;
+    }
+    const distance = Math.hypot(point.x - node.xM, point.y - node.yM);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearest = station;
+    }
+  }
+  return nearest;
+}
+
+function selectStationForUpgrade(stationId: number): void {
+  const station = snapshot?.stations.find((candidate) => candidate.id === stationId);
+  if (!station) {
+    return;
+  }
+  selectedStationId = stationId;
+  stationFormSelect.value = station.form;
+  stationTemplateSelect.value = station.templateId;
+  stationLineCapacityInput.value = String(station.lineCapacity);
+  stationPlatformLengthSelect.value = String(station.platformLengthCars);
+  renderStationSelectionState();
+  requestStationQuote(true);
+  redrawOverlay();
+}
+
+function clearStationSelection(): void {
+  selectedStationId = null;
+  currentStationQuote = null;
+  renderStationSelectionState();
+  updateStationQuoteCard();
+  redrawOverlay();
+}
+
+function applyStationUpgrade(): void {
+  if (!game || selectedStationId === null) {
+    return;
+  }
+  try {
+    game.upgrade_station_json(
+      selectedStationId,
+      JSON.stringify(currentStationInput()),
+    );
+    const stationId = selectedStationId;
+    currentStationQuote = null;
+    refreshSnapshot(true);
+    selectStationForUpgrade(stationId);
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+
 function requestStationQuote(force = false): void {
-  if (!game || !hoverWorld || activeTool !== "station") {
+  if (!game || activeTool !== "station") {
+    return;
+  }
+  const station =
+    selectedStationId === null
+      ? undefined
+      : snapshot?.stations.find((candidate) => candidate.id === selectedStationId);
+  if (!station && !hoverWorld) {
     return;
   }
   const now = performance.now();
@@ -2238,9 +2639,20 @@ function requestStationQuote(force = false): void {
   }
   lastStationQuoteAt = now;
   try {
-    currentStationQuote = JSON.parse(
-      game.station_quote_json(hoverWorld.x, hoverWorld.y, JSON.stringify(currentStationInput())),
-    ) as StationQuote;
+    currentStationQuote = station
+      ? (JSON.parse(
+          game.station_upgrade_quote_json(
+            station.id,
+            JSON.stringify(currentStationInput()),
+          ),
+        ) as StationQuote)
+      : (JSON.parse(
+          game.station_quote_json(
+            hoverWorld!.x,
+            hoverWorld!.y,
+            JSON.stringify(currentStationInput()),
+          ),
+        ) as StationQuote);
     updateStationQuoteCard();
     redrawOverlay();
   } catch (error) {
@@ -2286,6 +2698,303 @@ function nearestTrackNode(point: TrackPoint, maxDistanceM: number): TrackNode | 
   return nearest;
 }
 
+function findDemolitionTarget(point: TrackPoint): DemolitionTarget | null {
+  if (!snapshot) {
+    return null;
+  }
+  for (const station of snapshot.stations) {
+    const node = snapshot.trackNodes.find((candidate) => candidate.id === station.nodeId);
+    if (node && Math.hypot(point.x - node.xM, point.y - node.yM) <= 360) {
+      return { kind: "station", id: station.id, nodeId: node.id };
+    }
+  }
+  for (const node of snapshot.trackNodes) {
+    if (
+      node.stationId === null &&
+      Math.hypot(point.x - node.xM, point.y - node.yM) <= 260
+    ) {
+      return { kind: "node", id: node.id, nodeId: node.id };
+    }
+  }
+  const edge = findNearestEdge(point, 220);
+  return edge ? { kind: "edge", id: edge.id } : null;
+}
+
+function demolishAtCursor(): void {
+  if (!game || !hoverWorld) {
+    return;
+  }
+  const target = findDemolitionTarget(hoverWorld);
+  if (!target) {
+    showToast("这里没有可拆除的设施", "error");
+    return;
+  }
+  try {
+    if (target.kind === "station") {
+      game.remove_station_json(target.id);
+    } else if (target.kind === "node") {
+      game.remove_track_node_json(target.id);
+    } else {
+      game.remove_track_edge_json(target.id);
+    }
+    if (selectedEdgeId === target.id) {
+      selectedEdgeId = null;
+    }
+    currentTrackQuote = null;
+    refreshSnapshot(true);
+    renderEdgeControls();
+    renderInfoPanels();
+    redrawOverlay();
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+
+function deleteSelectedLine(): void {
+  if (!game || selectedLineId === null) {
+    return;
+  }
+  try {
+    game.delete_line_json(selectedLineId);
+    selectedLineId = null;
+    refreshSnapshot(true);
+    renderOperationsPanel();
+    redrawOverlay();
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+function normalizeAngle(angle: number): number {
+  return Math.atan2(Math.sin(angle), Math.cos(angle));
+}
+
+function nodeDegree(nodeId: number): number {
+  return (snapshot?.trackEdges ?? []).filter(
+    (edge) => edge.fromNodeId === nodeId || edge.toNodeId === nodeId,
+  ).length;
+}
+
+function outwardAngleForEdge(edge: TrackEdge, node: TrackNode): number | null {
+  if (edge.fromNodeId === node.id) {
+    const dx = edge.control1.x - node.xM;
+    const dy = edge.control1.y - node.yM;
+    return Math.hypot(dx, dy) > 1e-6 ? Math.atan2(dy, dx) : null;
+  }
+  if (edge.toNodeId === node.id) {
+    const dx = edge.control2.x - node.xM;
+    const dy = edge.control2.y - node.yM;
+    return Math.hypot(dx, dy) > 1e-6 ? Math.atan2(dy, dx) : null;
+  }
+  return null;
+}
+
+function angleOffsetLabel(offsetDegrees: number): string {
+  if (offsetDegrees === 0) {
+    return "直行";
+  }
+  if (Math.abs(offsetDegrees) === 180) {
+    return "反向";
+  }
+  if (Math.abs(offsetDegrees) === 90) {
+    return `${offsetDegrees > 0 ? "+" : ""}${offsetDegrees}° T`;
+  }
+  return `${offsetDegrees > 0 ? "+" : ""}${offsetDegrees}°`;
+}
+
+function incidentAngles(node: TrackNode): number[] {
+  if (!snapshot) {
+    return [];
+  }
+  return snapshot.trackEdges
+    .filter((edge) => edge.fromNodeId === node.id || edge.toNodeId === node.id)
+    .map((edge) => outwardAngleForEdge(edge, node))
+    .filter((angle): angle is number => angle !== null);
+}
+
+function buildSourceAngleOptions(node: TrackNode): TrackAngleOption[] {
+  const occupied = incidentAngles(node);
+  if (occupied.length === 0) {
+    return [];
+  }
+  const base =
+    occupied.length === 1
+      ? normalizeAngle(occupied[0] + Math.PI)
+      : node.headingRad ?? normalizeAngle(occupied[0] + Math.PI);
+  return [0, 45, 90, 135, 180, -135, -90, -45].map((offsetDegrees) => {
+    const heading = normalizeAngle(base + (offsetDegrees * Math.PI) / 180);
+    return {
+      headingDegrees: (heading * 180) / Math.PI,
+      handleRadians: heading,
+      offsetDegrees,
+      label: angleOffsetLabel(offsetDegrees),
+    };
+  });
+}
+
+function buildTargetAngleOptions(node: TrackNode): TrackAngleOption[] {
+  const occupied = incidentAngles(node);
+  if (occupied.length === 0) {
+    return [];
+  }
+  const axis = node.headingRad ?? normalizeAngle(occupied[0] + Math.PI);
+  return [0, 45, 90, 135, 180, -135, -90, -45].map((offsetDegrees) => {
+    const arrival = normalizeAngle(axis + (offsetDegrees * Math.PI) / 180);
+    return {
+      headingDegrees: (arrival * 180) / Math.PI,
+      handleRadians: normalizeAngle(arrival + Math.PI),
+      offsetDegrees,
+      label: angleOffsetLabel(offsetDegrees),
+    };
+  });
+}
+
+function renderAnglePicker(
+  container: HTMLDivElement,
+  options: TrackAngleOption[],
+  selectedDegrees: number | null,
+  onPick: (option: TrackAngleOption) => void,
+): string {
+  container.replaceChildren();
+  let selectedLabel = "直行";
+  for (const option of options) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = option.label;
+    const selected =
+      selectedDegrees !== null &&
+      Math.abs(
+        normalizeAngle(((option.headingDegrees - selectedDegrees) * Math.PI) / 180),
+      ) < 0.002;
+    button.classList.toggle("active", selected);
+    if (selected) {
+      selectedLabel = option.label;
+    }
+    button.addEventListener("click", () => onPick(option));
+    container.append(button);
+  }
+  return selectedLabel;
+}
+
+function updateTrackAngleUi(): void {
+  trackAngleBox.hidden = trackAngleOptions.length === 0;
+  trackTargetAngleBox.hidden = trackTargetAngleOptions.length === 0;
+
+  const sourceLabel = renderAnglePicker(
+    trackAngleOptionsContainer,
+    trackAngleOptions,
+    selectedTrackHeadingDegrees,
+    (option) => {
+      selectedTrackHeadingDegrees = option.headingDegrees;
+      updateTrackAngleUi();
+      requestTrackQuote(true);
+      redrawOverlay();
+    },
+  );
+  trackAngleLabel.textContent =
+    sourceLabel === "直行" ? "沿原线直行" : `选择：${sourceLabel}`;
+
+  const targetLabel = renderAnglePicker(
+    trackTargetAngleOptionsContainer,
+    trackTargetAngleOptions,
+    selectedTargetHeadingDegrees,
+    (option) => {
+      selectedTargetHeadingDegrees = option.headingDegrees;
+      updateTrackAngleUi();
+      requestTrackQuote(true);
+      redrawOverlay();
+    },
+  );
+  trackTargetAngleLabel.textContent =
+    targetLabel === "直行" ? "沿原线直行" : `选择：${targetLabel}`;
+}
+
+function clearTrackTargetAngles(): void {
+  trackTargetAngleOptions = [];
+  trackTargetNodeId = null;
+  selectedTargetHeadingDegrees = null;
+  updateTrackAngleUi();
+}
+
+function prepareTrackAngleOptions(nodeId: number): void {
+  const node = snapshot?.trackNodes.find((candidate) => candidate.id === nodeId);
+  trackAngleOptions = node ? buildSourceAngleOptions(node) : [];
+  const straight = trackAngleOptions.find((option) => option.offsetDegrees === 0);
+  selectedTrackHeadingDegrees = straight?.headingDegrees ?? null;
+  clearTrackTargetAngles();
+  updateNodeHeadingControl();
+}
+
+function prepareTrackTargetAngles(node: TrackNode, chordHeading: number): void {
+  if (nodeDegree(node.id) === 0) {
+    if (trackTargetNodeId !== null) {
+      clearTrackTargetAngles();
+    }
+    return;
+  }
+  if (trackTargetNodeId === node.id && trackTargetAngleOptions.length > 0) {
+    return;
+  }
+  trackTargetNodeId = node.id;
+  trackTargetAngleOptions = buildTargetAngleOptions(node);
+  let best: TrackAngleOption | null = null;
+  let bestDifference = Number.POSITIVE_INFINITY;
+  for (const option of trackTargetAngleOptions) {
+    const difference = Math.abs(
+      normalizeAngle((option.headingDegrees * Math.PI) / 180 - chordHeading),
+    );
+    if (difference < bestDifference) {
+      bestDifference = difference;
+      best = option;
+    }
+  }
+  selectedTargetHeadingDegrees = best?.headingDegrees ?? null;
+  updateTrackAngleUi();
+}
+
+function angleHandlePoint(node: TrackNode, option: TrackAngleOption): TrackPoint {
+  const radius = 540;
+  return {
+    x: node.xM + Math.cos(option.handleRadians) * radius,
+    y: node.yM + Math.sin(option.handleRadians) * radius,
+  };
+}
+function drawAngleHandles(
+  node: TrackNode,
+  options: TrackAngleOption[],
+  selectedDegrees: number | null,
+  colour: number,
+): void {
+  for (const option of options) {
+    const selected =
+      selectedDegrees !== null &&
+      Math.abs(
+        normalizeAngle(((option.headingDegrees - selectedDegrees) * Math.PI) / 180),
+      ) < 0.002;
+    const handle = angleHandlePoint(node, option);
+    overlayGraphics
+      .moveTo(node.xM, node.yM)
+      .lineTo(handle.x, handle.y)
+      .stroke({ color: colour, width: 18, alpha: 0.36 });
+    overlayGraphics
+      .circle(handle.x, handle.y, selected ? 124 : 102)
+      .fill({ color: selected ? colour : 0xf8f4e9, alpha: 0.98 })
+      .stroke({ color: colour, width: 36, alpha: 0.96 });
+    const label = new Text({
+      text: option.label,
+      style: {
+        fontFamily: "Manrope, Microsoft YaHei, sans-serif",
+        fontSize: 96,
+        fontWeight: "700",
+        fill: selected ? 0xffffff : 0x17252c,
+        stroke: selected ? undefined : { color: 0xf8f4e9, width: 18 },
+      },
+    });
+    label.anchor.set(0.5);
+    label.position.set(handle.x, handle.y);
+    overlayLabels.addChild(label);
+  }
+}
+
 function requestTrackQuote(force = false): void {
   if (
     !game ||
@@ -2305,6 +3014,14 @@ function requestTrackQuote(force = false): void {
   const targetNodeId = canSnap ? targetNode.id : 0;
   const targetX = canSnap ? targetNode.xM : hoverWorld.x;
   const targetY = canSnap ? targetNode.yM : hoverWorld.y;
+  const fromNode = snapshot?.trackNodes.find((node) => node.id === trackStartNodeId);
+  if (canSnap && targetNode && fromNode) {
+    const chordHeading = Math.atan2(
+      targetNode.yM - fromNode.yM,
+      targetNode.xM - fromNode.xM,
+    );
+    prepareTrackTargetAngles(targetNode, chordHeading);
+  }
   try {
     currentTrackQuote = JSON.parse(
       game.track_quote_json(
@@ -2313,6 +3030,8 @@ function requestTrackQuote(force = false): void {
         targetY,
         targetNodeId,
         trackMode,
+        selectedTrackHeadingDegrees ?? Number.NaN,
+        canSnap ? selectedTargetHeadingDegrees ?? Number.NaN : Number.NaN,
       ),
     ) as TrackQuote;
     updateTrackQuoteCard();
@@ -2326,7 +3045,13 @@ function requestTrackQuote(force = false): void {
 
 function cancelTrackDrawing(): void {
   trackStartNodeId = null;
+  trackAngleOptions = [];
+  selectedTrackHeadingDegrees = null;
+  trackTargetAngleOptions = [];
+  trackTargetNodeId = null;
+  selectedTargetHeadingDegrees = null;
   currentTrackQuote = null;
+  updateTrackAngleUi();
   updateNodeHeadingControl();
   updateTrackQuoteCard();
   redrawOverlay();
@@ -2350,6 +3075,7 @@ function performTrackClick(): void {
         refreshSnapshot(true);
         trackStartNodeId = nodeId;
       }
+      prepareTrackAngleOptions(trackStartNodeId);
       currentTrackQuote = null;
       updateNodeHeadingControl();
       updateTrackQuoteCard();
@@ -2358,6 +3084,21 @@ function performTrackClick(): void {
       showToast(errorMessage(error), "error");
     }
     return;
+  }
+
+  const startNode = snapshot.trackNodes.find((node) => node.id === trackStartNodeId);
+  if (startNode && trackAngleOptions.length > 0) {
+    const pickedAngle = trackAngleOptions.find((option) => {
+      const handle = angleHandlePoint(startNode, option);
+      return Math.hypot(hoverWorld!.x - handle.x, hoverWorld!.y - handle.y) <= 170;
+    });
+    if (pickedAngle) {
+      selectedTrackHeadingDegrees = pickedAngle.headingDegrees;
+      updateTrackAngleUi();
+      requestTrackQuote(true);
+      redrawOverlay();
+      return;
+    }
   }
 
   const nearNode = nearestTrackNode(hoverWorld, 360);
@@ -2386,6 +3127,8 @@ function performTrackClick(): void {
         targetY,
         targetNodeId,
         trackMode,
+        selectedTrackHeadingDegrees ?? Number.NaN,
+        targetNodeId !== 0 ? selectedTargetHeadingDegrees ?? Number.NaN : Number.NaN,
       ),
     ) as {
       edgeId: number;
@@ -2398,7 +3141,7 @@ function performTrackClick(): void {
     refreshSnapshot(true);
     trackStartNodeId = outcome.toNodeId;
     currentTrackQuote = null;
-    updateNodeHeadingControl();
+    prepareTrackAngleOptions(trackStartNodeId);
     updateTrackQuoteCard();
     redrawOverlay();
   } catch (error) {
@@ -2538,6 +3281,19 @@ function renderOperationsPanel(): void {
   }
 }
 
+function ensureLineForEditing(): void {
+  if (!game || !snapshot?.settlement) {
+    return;
+  }
+  if (snapshot.lines.length === 0) {
+    selectedLineId = game.create_line("", "");
+    refreshSnapshot(true);
+    return;
+  }
+  if (selectedLineId === null || !snapshot.lines.some((line) => line.id === selectedLineId)) {
+    selectedLineId = snapshot.lines[0].id;
+  }
+}
 function createNewLine(): void {
   if (!game || !snapshot?.settlement) {
     showToast("请先建立初始聚落，再创建线路", "error");

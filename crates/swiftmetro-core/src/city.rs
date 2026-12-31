@@ -108,7 +108,14 @@ impl CityState {
         }
     }
 
-    pub fn initialize(world: &World, site_x_m: f64, site_y_m: f64, seed: u64, day: u64) -> Self {
+    pub fn initialize(
+        world: &World,
+        site_x_m: f64,
+        site_y_m: f64,
+        target_population: u32,
+        seed: u64,
+        day: u64,
+    ) -> Self {
         let mut city = Self {
             buildings: Vec::new(),
             next_id: 1,
@@ -117,29 +124,87 @@ impl CityState {
         let Some((site_x, site_y)) = world.world_to_cell(site_x_m, site_y_m) else {
             return city;
         };
-        let mut rng = Rng::new(seed ^ 0x4349_5459_0000_0001);
-        let radius_cells = (900.0 / world.cell_m).round() as i32;
-        let initial: [(BuildingKind, usize); 3] = [
-            (BuildingKind::Residential, 16),
-            (BuildingKind::Workplace, 6),
-            (BuildingKind::Mall, 4),
-        ];
-        for (kind, count) in initial {
-            for _ in 0..count {
-                let _ = city.spawn_near_cell(
-                    world,
-                    SpawnRequest {
-                        center_x: site_x,
-                        center_y: site_y,
-                        radius_cells,
-                        kind,
-                        level: 1,
-                        blocked: &[],
-                        day,
-                    },
-                    &mut rng,
-                );
+        let target_population = target_population.max(450);
+        let mut rng = Rng::new(
+            seed ^ 0x4349_5459_0000_0001
+                ^ (target_population as u64).wrapping_mul(0x9E37_79B9)
+                ^ (site_x as u64).rotate_left(17)
+                ^ site_y as u64,
+        );
+        let radius_cells = ((760.0 + target_population as f64 * 0.16).clamp(760.0, 1_120.0)
+            / world.cell_m)
+            .round() as i32;
+
+        let home_count = (target_population / 120).clamp(8, 18) as usize;
+        let mut home_levels = vec![1_u8; home_count];
+        let mut extra = target_population.saturating_sub(home_count as u32 * 90);
+        for level in &mut home_levels {
+            if extra < 90 {
+                break;
             }
+            *level = 2;
+            extra -= 90;
+        }
+        for level in &mut home_levels {
+            if *level != 2 || extra < 140 {
+                continue;
+            }
+            *level = 3;
+            extra -= 140;
+        }
+        for level in home_levels {
+            let _ = city.spawn_near_cell(
+                world,
+                SpawnRequest {
+                    center_x: site_x,
+                    center_y: site_y,
+                    radius_cells,
+                    kind: BuildingKind::Residential,
+                    level,
+                    blocked: &[],
+                    day,
+                },
+                &mut rng,
+            );
+        }
+
+        let workplace_count = (target_population / 340).clamp(3, 8) as usize;
+        for index in 0..workplace_count {
+            let level = if target_population >= 1_800 && index % 3 == 2 {
+                2
+            } else {
+                1
+            };
+            let _ = city.spawn_near_cell(
+                world,
+                SpawnRequest {
+                    center_x: site_x,
+                    center_y: site_y,
+                    radius_cells,
+                    kind: BuildingKind::Workplace,
+                    level,
+                    blocked: &[],
+                    day,
+                },
+                &mut rng,
+            );
+        }
+
+        let mall_count = (target_population / 620).clamp(2, 5) as usize;
+        for _ in 0..mall_count {
+            let _ = city.spawn_near_cell(
+                world,
+                SpawnRequest {
+                    center_x: site_x,
+                    center_y: site_y,
+                    radius_cells,
+                    kind: BuildingKind::Mall,
+                    level: 1,
+                    blocked: &[],
+                    day,
+                },
+                &mut rng,
+            );
         }
         city
     }
@@ -579,6 +644,7 @@ fn cell_is_buildable(world: &World, x: usize, y: usize) -> bool {
 mod tests {
     use super::*;
     use crate::config::GameConfig;
+    use crate::world::estimate_settlement_population;
 
     fn world(seed: u64) -> World {
         let config = GameConfig::load_embedded().unwrap();
@@ -590,7 +656,14 @@ mod tests {
     fn initial_town_has_homes_jobs_and_shops() {
         let world = world(20261231);
         let site = &world.candidates[0];
-        let city = CityState::initialize(&world, site.x_m, site.y_m, 20261231, 0);
+        let city = CityState::initialize(
+            &world,
+            site.x_m,
+            site.y_m,
+            estimate_settlement_population(site.score),
+            20261231,
+            0,
+        );
         assert!(city
             .buildings
             .iter()
@@ -607,7 +680,14 @@ mod tests {
     fn metro_anchors_drive_daily_growth_and_hospital() {
         let world = world(9);
         let site = &world.candidates[0];
-        let mut city = CityState::initialize(&world, site.x_m, site.y_m, 9, 0);
+        let mut city = CityState::initialize(
+            &world,
+            site.x_m,
+            site.y_m,
+            estimate_settlement_population(site.score),
+            9,
+            0,
+        );
         let before = city.buildings.len();
         let anchors = vec![GrowthAnchor {
             x_m: site.x_m,
@@ -627,7 +707,14 @@ mod tests {
     fn demolition_quote_removes_affected_buildings_only_on_apply() {
         let world = world(12);
         let site = &world.candidates[0];
-        let mut city = CityState::initialize(&world, site.x_m, site.y_m, 12, 0);
+        let mut city = CityState::initialize(
+            &world,
+            site.x_m,
+            site.y_m,
+            estimate_settlement_population(site.score),
+            12,
+            0,
+        );
         let target = city.buildings[0].clone();
         let quote = city.demolition_quote(
             &world,

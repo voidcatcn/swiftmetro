@@ -10,6 +10,8 @@ test("generates a map, settles the town, and surveys an area", async ({ page }) 
   });
 
   await page.goto("/");
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await page.locator("#menu-new-game-button").click();
   await expect(page.locator("#new-game-modal")).toBeVisible();
   await page.locator("#seed-input").fill("20261231");
   await page.getByRole("button", { name: "生成地图并开始" }).click();
@@ -58,6 +60,8 @@ test("builds a station, surveys geology, and draws a curved track", async ({ pag
   });
 
   await page.goto("/");
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await page.locator("#menu-new-game-button").click();
   await page.locator("#new-game-modal").waitFor({ state: "visible" });
   await page.locator("#seed-input").fill("20261231");
   await page.getByRole("button", { name: "生成地图并开始" }).click();
@@ -116,6 +120,7 @@ test("builds a station, surveys geology, and draws a curved track", async ({ pag
     [0.707, -0.707],
   ];
   let built = false;
+  let builtTarget: { x: number; y: number } | null = null;
   for (const distance of [520, 760, 940]) {
     for (const [dx, dy] of directions) {
       const tx = worldX + dx * distance;
@@ -131,6 +136,7 @@ test("builds a station, surveys geology, and draws a curved track", async ({ pag
       if (quoteText.includes("km") && !classes.includes("bad")) {
         await page.mouse.click(target.x, target.y);
         built = true;
+        builtTarget = target;
         break;
       }
     }
@@ -145,6 +151,15 @@ test("builds a station, surveys geology, and draws a curved track", async ({ pag
   await expect(page.locator("#settlement-panel")).toBeVisible();
   await expect(page.locator("#candidate-list")).toContainText("1车站");
   await page.screenshot({ path: "test-results/stage2-construction.png", fullPage: true });
+  expect(builtTarget).not.toBeNull();
+  if (builtTarget) {
+    await page.keyboard.press("b");
+    await page.mouse.click(
+      (stationPoint.x + builtTarget.x) / 2,
+      (stationPoint.y + builtTarget.y) / 2,
+    );
+    await expect(page.locator("#status-message")).toContainText("已拆除");
+  }
   expect(errors).toEqual([]);
 });
 
@@ -158,6 +173,8 @@ test("creates a line, assigns 8A trains, and carries passengers", async ({ page 
   });
 
   await page.goto("/");
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await page.locator("#menu-new-game-button").click();
   await page.locator("#new-game-modal").waitFor({ state: "visible" });
   await page.locator("#seed-input").fill("20261231");
   await page.locator('input[name="budget"][value="unlimited"]').check();
@@ -193,6 +210,16 @@ test("creates a line, assigns 8A trains, and carries passengers", async ({ page 
   await page.waitForTimeout(130);
   await page.mouse.click(firstPoint.x, firstPoint.y);
   await expect(page.locator("#status-message")).toContainText("车站");
+
+  await page.mouse.click(firstPoint.x, firstPoint.y);
+  await expect(page.locator("#station-selection")).toBeVisible();
+  await page.locator("#station-template").selectOption("twinIsland4");
+  await page.locator("#station-line-capacity").fill("6");
+  await page.waitForTimeout(150);
+  await expect(page.locator("#station-quote")).not.toHaveClass(/bad/);
+  await page.locator("#apply-station-upgrade").click();
+  await expect(page.locator("#status-message")).toContainText("升级");
+  await page.locator("#cancel-station-selection").click();
 
   await page.locator('.tool[data-tool="survey"]').click();
   await page.locator("#survey-radius").fill("2500");
@@ -252,6 +279,8 @@ test("creates a line, assigns 8A trains, and carries passengers", async ({ page 
   if (!secondWorld) {
     return;
   }
+  await expect(page.locator("#track-angle-box")).toBeVisible();
+  await expect(page.locator("#track-angle-options button")).toHaveCount(8);
   await page.keyboard.press("Escape");
   const secondPoint = toScreen(secondWorld.x, secondWorld.y);
 
@@ -266,7 +295,7 @@ test("creates a line, assigns 8A trains, and carries passengers", async ({ page 
   await expect(page.locator("#edge-direction")).toHaveValue("forward");
 
   await page.locator('.tool[data-tool="line"]').click();
-  await page.locator("#new-line-button").click();
+  await expect(page.locator("#line-editor")).toBeVisible();
   await page.mouse.click(firstPoint.x, firstPoint.y);
   await page.mouse.click(secondPoint.x, secondPoint.y);
   await expect(page.locator("#line-waypoint-list")).toContainText("车站");
@@ -297,6 +326,8 @@ test("saves to IndexedDB, reloads the city, and accepts shared seed configuratio
   });
 
   await page.goto("/");
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await page.locator("#menu-new-game-button").click();
   await page.locator("#new-game-modal").waitFor({ state: "visible" });
   await page.locator("#seed-input").fill("20261231");
   await page.getByRole("button", { name: "生成地图并开始" }).click();
@@ -315,14 +346,12 @@ test("saves to IndexedDB, reloads the city, and accepts shared seed configuratio
   await expect(page.locator("#save-modal")).toBeHidden();
 
   await page.reload();
-  await expect(page.locator("#new-game-modal")).toBeVisible();
-  await page.locator("#new-game-modal").getByRole("button", { name: "关闭" }).click();
-  await expect(page.locator("#new-game-modal")).toBeHidden();
-  await page.locator("#save-button").click();
-  await expect(page.locator("#save-list")).toContainText("存档测试");
-  const row = page.locator(".save-item", { hasText: "存档测试" });
-  await row.getByRole("button", { name: "读取" }).click();
-  await expect(page.locator("#save-modal")).toBeHidden();
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await expect(page.locator("#continue-game-button")).toBeEnabled();
+  await expect(page.locator("#continue-save-label")).toContainText("存档测试");
+  await expect(page.locator("#menu-load-game-button")).toBeVisible();
+  await page.locator("#continue-game-button").click();
+  await expect(page.locator("#main-menu")).toBeHidden();
   await expect(page.locator("#toast")).toContainText("已读取存档");
   await expect(page.locator("#stat-money")).not.toHaveText("—");
   await page.locator('.tool[data-tool="pan"]').click();
@@ -343,5 +372,68 @@ test("saves to IndexedDB, reloads the city, and accepts shared seed configuratio
   await expect(page.locator('input[name="budget"][value="unlimited"]')).toBeChecked();
   await expect(page.locator("#goal-select")).toHaveValue("commuter-network");
   expect(savedX).not.toBeNull();
+  expect(errors).toEqual([]);
+});
+
+
+
+
+
+test("supports city-builder shortcuts and varied candidate populations", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() === "error") {
+      errors.push(`console: ${message.text()}`);
+    }
+  });
+
+  await page.goto("/");
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await expect(page.locator("#continue-game-button")).toBeDisabled();
+  await page.locator("#menu-new-game-button").click();
+  await expect(page.locator("#new-game-modal")).toBeVisible();
+  await page.getByRole("button", { name: "生成地图并开始" }).click();
+  await expect(page.locator("#new-game-modal")).toBeHidden({ timeout: 30_000 });
+
+  const populationTexts = await page.locator(".candidate small").allTextContents();
+  expect(populationTexts.every((text) => text.includes("预计"))).toBe(true);
+  const populations = populationTexts
+    .map((text) => text.match(/预计\s*([\d,]+)\s*人/)?.[1])
+    .filter((value): value is string => Boolean(value));
+  expect(new Set(populations).size).toBeGreaterThan(1);
+
+  await page.locator(".candidate").first().click();
+  const before = {
+    x: Number(await page.locator("#canvas-host").getAttribute("data-camera-x")),
+    y: Number(await page.locator("#canvas-host").getAttribute("data-camera-y")),
+  };
+  await page.keyboard.down("w");
+  await page.waitForTimeout(220);
+  await page.keyboard.up("w");
+  await expect
+    .poll(async () => Number(await page.locator("#canvas-host").getAttribute("data-camera-y")))
+    .not.toBe(before.y);
+  await page.keyboard.down("d");
+  await page.waitForTimeout(220);
+  await page.keyboard.up("d");
+  await expect
+    .poll(async () => Number(await page.locator("#canvas-host").getAttribute("data-camera-x")))
+    .not.toBe(before.x);
+
+  await page.keyboard.press("Space");
+  await expect(page.locator('#speed-controls button[data-speed="1"]')).toHaveClass(/active/);
+  await page.keyboard.press("Space");
+  await expect(page.locator('#speed-controls button[data-speed="0"]')).toHaveClass(/active/);
+  await page.keyboard.press("3");
+  await expect(page.locator('#speed-controls button[data-speed="4"]')).toHaveClass(/active/);
+  await page.keyboard.press("4");
+  await expect(page.locator('#speed-controls button[data-speed="8"]')).toHaveClass(/active/);
+  await page.keyboard.press("Space");
+  await page.keyboard.press("b");
+  await expect(page.locator('.tool[data-tool="demolish"]')).toHaveClass(/active/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator('.tool[data-tool="inspect"]')).toHaveClass(/active/);
+
   expect(errors).toEqual([]);
 });

@@ -738,7 +738,7 @@ impl World {
                 id: 0,
                 x_m: self.width_m * 0.5,
                 y_m: self.width_m * 0.5,
-                score: 0.0,
+                score: 0.2,
                 label: "中央平地".to_owned(),
             });
         }
@@ -915,6 +915,10 @@ fn distance_band_score(distance_cells: u32, near: f32, ideal: f32, far: f32) -> 
     }
 }
 
+pub fn estimate_settlement_population(score: f32) -> u32 {
+    (720.0 + score.clamp(0.0, 1.0) * 1_760.0).round() as u32
+}
+
 fn site_label(fresh_distance: u32, sea_distance: u32, flatness: f32, height: f32) -> String {
     if fresh_distance <= 28 {
         "滨水台地".to_owned()
@@ -1034,6 +1038,12 @@ mod tests {
         assert!(tunnelable > 5000, "应存在可挖隧道区域，实际 {tunnelable}");
         assert!(blocked > 5000, "应存在禁止隧道区域，实际 {blocked}");
         assert!(!world.candidates.is_empty());
+        let populations: std::collections::BTreeSet<u32> = world
+            .candidates
+            .iter()
+            .map(|candidate| estimate_settlement_population(candidate.score))
+            .collect();
+        assert!(populations.len() >= 2, "不同选址应具有不同的人口发展潜力");
     }
 
     #[test]

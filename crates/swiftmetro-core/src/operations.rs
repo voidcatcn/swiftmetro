@@ -482,19 +482,27 @@ impl OperationsState {
         config: &GameConfig,
     ) {
         let ids: Vec<u32> = self.lines.iter().map(|line| line.id).collect();
+        let mut respawn = Vec::new();
         for line_id in ids {
             let Some(index) = self.lines.iter().position(|line| line.id == line_id) else {
                 continue;
             };
             let mut candidate = self.lines[index].clone();
+            let old_edges = candidate.route_edges.clone();
+            let route_changed;
             if candidate.waypoints.len() < 2 {
                 apply_empty_route(&mut candidate, config);
+                route_changed = !old_edges.is_empty();
             } else {
                 match compute_line_route(&candidate, infrastructure, config) {
-                    Ok(route) => apply_route(&mut candidate, route, config),
+                    Ok(route) => {
+                        route_changed = route.route_edges != old_edges;
+                        apply_route(&mut candidate, route, config);
+                    }
                     Err(error) => {
                         candidate.valid = false;
                         candidate.error = Some(error.to_string());
+                        route_changed = true;
                     }
                 }
             }
@@ -502,9 +510,50 @@ impl OperationsState {
                 self.drop_line_service(line_id);
                 candidate.train_count = 0;
                 candidate.train_composition = None;
+            } else if candidate.valid
+                && route_changed
+                && candidate.train_count > 0
+                && candidate.train_composition.is_some()
+            {
+                respawn.push((
+                    line_id,
+                    candidate.train_composition.expect("已检查编组存在"),
+                    candidate.train_count,
+                ));
             }
             self.lines[index] = candidate.clone();
             sync_platform_assignments(&candidate, infrastructure);
+        }
+        for (line_id, composition, train_count) in respawn {
+            let plan = ServicePlan {
+                line_id,
+                composition,
+                train_count,
+                cost_delta: 0.0,
+            };
+            let _ = self.apply_line_service(&plan, infrastructure, config);
+        }
+    }
+
+    pub fn remove_station_waypoints(&mut self, station_id: u32) {
+        for line in &mut self.lines {
+            let before = line.waypoints.len();
+            line.waypoints
+                .retain(|waypoint| waypoint.station_id != Some(station_id));
+            if line.waypoints.len() != before {
+                line.valid = false;
+                line.error = Some("线路站点已拆除".to_owned());
+            }
+        }
+    }
+
+    pub fn delete_line(&mut self, line_id: u32, infrastructure: &mut InfrastructureState) {
+        self.drop_line_service(line_id);
+        self.lines.retain(|line| line.id != line_id);
+        for station in &mut infrastructure.stations {
+            station
+                .assigned_lines
+                .retain(|assignment| assignment.line_id != line_id);
         }
     }
 
@@ -1444,7 +1493,7 @@ fn generate_demand(
     if population == 0 {
         return 0;
     }
-    let trips_per_hour = ((population as f64 / 360.0).round() as usize).clamp(1, 10);
+    let trips_per_hour = ((population as f64 / 90.0).round() as usize).clamp(2, 24);
     let mut rng = operations.rng.clone();
     let mut generated = 0_u32;
 

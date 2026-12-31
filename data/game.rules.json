@@ -121,8 +121,8 @@
   },
   "economy": {
     "startingBudget": 80000000,
-    "fare": 4,
-    "monthlySubsidy": 1200000,
+    "fare": 8,
+    "monthlySubsidy": 100000,
     "surveyCostMultiplier": 1
   },
   "trains": {
