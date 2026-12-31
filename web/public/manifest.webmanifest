@@ -1,0 +1,19 @@
+{
+  "name": "SwiftMetro 地质地铁建造模拟",
+  "short_name": "SwiftMetro",
+  "description": "在地球化地质地形上选址建站、铺设自由轨道，并由地铁可达性驱动城市生长的开源模拟游戏。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#c8c5b6",
+  "theme_color": "#15242b",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

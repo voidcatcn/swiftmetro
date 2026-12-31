@@ -2,6 +2,7 @@ use std::fmt::Display;
 
 use serde::Deserialize;
 use serde_json::json;
+use swiftmetro_core::decode_game;
 use swiftmetro_core::{
     GameConfig, GameState, StationForm, StationPlanRequest, StructureMode, SurfaceKind,
     TrackPlanRequest, WaterKind,
@@ -55,6 +56,15 @@ impl SwiftMetroGame {
 
     pub fn snapshot_json(&self) -> String {
         self.inner.snapshot_json()
+    }
+
+    pub fn save_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        swiftmetro_core::encode_game(&self.inner).map_err(js_error)
+    }
+
+    pub fn load(bytes: &[u8]) -> Result<SwiftMetroGame, JsValue> {
+        let inner = decode_game(bytes).map_err(js_error)?;
+        Ok(Self { inner })
     }
 
     pub fn surface_rgba(&self) -> Vec<u8> {
@@ -164,6 +174,83 @@ impl SwiftMetroGame {
     pub fn set_node_heading(&mut self, node_id: u32, heading_degrees: f64) -> Result<(), JsValue> {
         self.inner
             .set_node_heading(node_id, heading_degrees)
+            .map_err(js_error)
+    }
+
+    pub fn create_line(&mut self, name: &str, color: &str) -> u32 {
+        self.inner.create_line(name, color)
+    }
+
+    pub fn add_line_waypoint_json(
+        &mut self,
+        line_id: u32,
+        node_id: u32,
+    ) -> Result<String, JsValue> {
+        let outcome = self
+            .inner
+            .add_line_waypoint(line_id, node_id)
+            .map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn remove_last_line_waypoint_json(&mut self, line_id: u32) -> Result<String, JsValue> {
+        let outcome = self
+            .inner
+            .remove_last_line_waypoint(line_id)
+            .map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn clear_line_json(&mut self, line_id: u32) -> Result<String, JsValue> {
+        let outcome = self.inner.clear_line(line_id).map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn set_line_loop_json(
+        &mut self,
+        line_id: u32,
+        closed_loop: bool,
+    ) -> Result<String, JsValue> {
+        let outcome = self
+            .inner
+            .set_line_loop(line_id, closed_loop)
+            .map_err(js_error)?;
+        serde_json::to_string(&outcome).map_err(js_error)
+    }
+
+    pub fn set_line_service_json(
+        &mut self,
+        line_id: u32,
+        composition: &str,
+        train_count: u32,
+    ) -> Result<String, JsValue> {
+        let plan = self
+            .inner
+            .set_line_service(line_id, composition, train_count)
+            .map_err(js_error)?;
+        serde_json::to_string(&plan).map_err(js_error)
+    }
+
+    pub fn set_line_platform(
+        &mut self,
+        line_id: u32,
+        station_id: u32,
+        track: u8,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .set_line_platform(line_id, station_id, track)
+            .map_err(js_error)
+    }
+
+    pub fn set_edge_direction(&mut self, edge_id: u32, direction: &str) -> Result<(), JsValue> {
+        self.inner
+            .set_edge_direction(edge_id, direction)
+            .map_err(js_error)
+    }
+
+    pub fn set_edge_priority(&mut self, edge_id: u32, priority: u8) -> Result<(), JsValue> {
+        self.inner
+            .set_edge_priority(edge_id, priority)
             .map_err(js_error)
     }
 

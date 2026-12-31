@@ -117,6 +117,14 @@ pub struct TrackNode {
     pub station_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EdgeDirection {
+    Bidirectional,
+    Forward,
+    Backward,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackEdge {
@@ -131,6 +139,8 @@ pub struct TrackEdge {
     pub cost: f64,
     pub pier_count: u32,
     pub piers: Vec<Point>,
+    pub direction: EdgeDirection,
+    pub priority: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +258,10 @@ impl InfrastructureState {
         self.stations.iter().find(|station| station.id == id)
     }
 
+    pub fn station_mut(&mut self, id: u32) -> Option<&mut Station> {
+        self.stations.iter_mut().find(|station| station.id == id)
+    }
+
     pub fn station_at_node(&self, node_id: u32) -> Option<&Station> {
         self.stations
             .iter()
@@ -335,6 +349,8 @@ impl InfrastructureState {
             cost,
             pier_count: plan.pier_count,
             piers: plan.piers.clone(),
+            direction: EdgeDirection::Bidirectional,
+            priority: 0,
         };
         self.edges.push(edge.clone());
         edge
@@ -343,6 +359,24 @@ impl InfrastructureState {
     pub fn set_node_heading(&mut self, node_id: u32, heading_rad: f64) -> bool {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) {
             node.heading_rad = Some(heading_rad);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_edge_direction(&mut self, edge_id: u32, direction: EdgeDirection) -> bool {
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == edge_id) {
+            edge.direction = direction;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_edge_priority(&mut self, edge_id: u32, priority: u8) -> bool {
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == edge_id) {
+            edge.priority = priority.min(5);
             true
         } else {
             false

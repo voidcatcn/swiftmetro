@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#15242b" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
     <title>SwiftMetro — 地质地铁建造模拟</title>
   </head>
   <body>
@@ -23,6 +24,7 @@
           <div class="stat"><span>资金</span><strong id="stat-money">—</strong></div>
           <div class="stat"><span>日期</span><strong id="stat-date">—</strong></div>
           <div class="stat"><span>已探测</span><strong id="stat-survey">—</strong></div>
+          <div class="stat"><span>运营</span><strong id="stat-operations">—</strong></div>
         </div>
         <div class="top-actions">
           <div class="segmented" id="speed-controls" aria-label="模拟速度">
@@ -36,6 +38,7 @@
             <button data-view="surface" class="active">地表</button>
             <button data-view="geology">地质调查</button>
           </div>
+          <button class="ghost-button" id="save-button">存档</button>
           <button class="primary-button" id="new-game-button">新游戏</button>
         </div>
       </header>
@@ -49,6 +52,9 @@
         </button>
         <button class="tool" data-tool="track" title="铺设自由轨道">
           <span class="tool-icon">⌒</span><span>轨道</span>
+        </button>
+        <button class="tool" data-tool="line" title="编辑线路与列车">
+          <span class="tool-icon">〰</span><span>线路</span>
         </button>
         <button class="tool" data-tool="survey" title="区域地质探测">
           <span class="tool-icon">◎</span><span>探测</span>
@@ -128,6 +134,49 @@
           <p class="hint">曲线两端自动保持相切；车站的 180° 直通方向由首个接入方向确定，也可在只连接一条轨道时调整节点方向。</p>
         </section>
 
+        <section id="operations-panel" hidden>
+          <p class="eyebrow">运营网络</p>
+          <h2>线路与列车</h2>
+          <p class="muted">线路由有序站点和可选经由节点组成；系统沿已铺轨道自动补全路径。点击地图上的车站或自由节点可追加路径点。</p>
+          <button type="button" class="secondary-button wide" id="new-line-button">＋ 新建线路</button>
+          <div id="line-list" class="line-list"></div>
+          <div id="line-editor" hidden>
+            <div class="line-editor-heading">
+              <span class="line-color-dot" id="line-color-dot"></span>
+              <strong id="line-editor-name">线路</strong>
+              <button type="button" class="text-button" id="clear-line-button">清空</button>
+            </div>
+            <ol id="line-waypoint-list" class="line-waypoints"></ol>
+            <div class="button-row">
+              <button type="button" class="text-button" id="undo-line-waypoint">撤销末节点</button>
+              <label class="check-row"><input type="checkbox" id="line-loop-checkbox" />闭合环线</label>
+            </div>
+            <div class="field-grid">
+              <label class="field compact">
+                <span>列车编组</span>
+                <select id="line-composition">
+                  <option value="8A">8A</option>
+                  <option value="6A">6A</option>
+                  <option value="4A">4A</option>
+                  <option value="8B">8B</option>
+                  <option value="6B">6B</option>
+                  <option value="4B">4B</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>列车数量</span>
+                <input id="line-train-count" type="number" min="0" max="30" step="1" value="2" />
+              </label>
+            </div>
+            <button type="button" class="secondary-button wide" id="apply-line-service">购置 / 调整列车</button>
+            <div class="quote-card" id="line-service-quote">
+              <span>完成两个以上路径点后，可选择编组与列车数量</span>
+            </div>
+            <div id="platform-assignment-list" class="platform-list"></div>
+          </div>
+          <p class="hint">模型命名为 8A、6A、4A、8B、6B、4B；同台换乘由线路在车站实际分配到的股道与月台模板决定。</p>
+        </section>
+
         <section id="survey-panel" hidden>
           <p class="eyebrow">地下信息</p>
           <h2>区域地质探测</h2>
@@ -148,6 +197,30 @@
           <h2>网格读数</h2>
           <div id="cell-info" class="cell-info">
             <p class="muted">移动鼠标查看所在网格。</p>
+          </div>
+          <div id="edge-controls" class="edge-controls" hidden>
+            <p class="eyebrow">轨道控制</p>
+            <h2 id="edge-control-title">轨道段</h2>
+            <label class="field compact">
+              <span>运行方向</span>
+              <select id="edge-direction">
+                <option value="bidirectional">双向</option>
+                <option value="forward">仅正向</option>
+                <option value="backward">仅反向</option>
+              </select>
+            </label>
+            <label class="field compact">
+              <span>道岔优先级</span>
+              <select id="edge-priority">
+                <option value="0">0 · 默认</option>
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5 · 最高</option>
+              </select>
+            </label>
+            <p class="hint">线路自动寻路会遵守单向轨优先级，并在同等条件下偏好更高优先级区段。</p>
           </div>
         </section>
 
@@ -184,6 +257,10 @@
             <span>地图种子</span>
             <input id="seed-input" name="seed" type="number" min="0" max="4294967295" value="20261231" />
           </label>
+          <div class="share-import">
+            <input id="share-code-input" type="text" placeholder="粘贴种子配置分享码" />
+            <button type="button" id="apply-share-code">应用</button>
+          </div>
 
           <fieldset class="choice-group">
             <legend>地图尺度</legend>
@@ -222,6 +299,30 @@
         </form>
       </div>
 
+      <div class="modal-backdrop" id="save-modal" hidden>
+        <div class="modal-card save-card">
+          <div class="modal-heading">
+            <div>
+              <p class="eyebrow">本地存储</p>
+              <h1>城市存档</h1>
+            </div>
+            <button type="button" class="icon-button" id="close-save-modal" aria-label="关闭">×</button>
+          </div>
+          <label class="field">
+            <span>当前存档名称</span>
+            <input id="current-save-name" type="text" maxlength="48" value="我的城市" />
+          </label>
+          <div class="button-row">
+            <button type="button" class="secondary-button" id="quick-save-button">保存当前进度</button>
+            <button type="button" class="text-button" id="save-as-new-button">另存为新存档</button>
+          </div>
+          <div class="button-row">
+            <button type="button" class="secondary-button" id="share-seed-button">复制种子配置</button>
+          </div>
+          <p class="hint">游戏会每 15 秒自动更新当前存档槽位。存档使用带版本号的二进制格式保存在浏览器 IndexedDB 中。</p>
+          <div id="save-list" class="save-list"></div>
+        </div>
+      </div>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
     </div>
     <script type="module" src="/src/main.ts"></script>

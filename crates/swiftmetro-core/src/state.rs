@@ -4,8 +4,12 @@ use thiserror::Error;
 use crate::city::{BlockedArea, Building, CityGrowthReport, CityState, CitySummary, GrowthAnchor};
 use crate::config::{ConfigError, GameConfig, GoalPreset, MapPreset};
 use crate::infrastructure::{
-    sample_control_curve, InfrastructureState, Point, Station, StationForm, StationPlanRequest,
-    StructureMode, TrackEdge, TrackNode, TrackPlanRequest,
+    sample_control_curve, EdgeDirection, InfrastructureState, Point, Station, StationForm,
+    StationPlanRequest, StructureMode, TrackEdge, TrackNode, TrackPlanRequest,
+};
+use crate::operations::{
+    passengers_for_snapshot, step_operations, LineMutationOutcome, OperationError, OperationsState,
+    Passenger, ServicePlan, Train, TrainComposition, TransitLine,
 };
 use crate::world::SiteCandidate;
 use crate::world::World;
@@ -46,6 +50,10 @@ pub enum GameError {
     InvalidHeading,
     #[error("工程不可施工：{0}")]
     InvalidConstruction(String),
+    #[error(transparent)]
+    Operation(#[from] OperationError),
+    #[error("未知轨道方向：{0}")]
+    UnknownEdgeDirection(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +256,9 @@ pub struct GameSnapshot {
     pub stations: Vec<Station>,
     pub track_nodes: Vec<TrackNode>,
     pub track_edges: Vec<TrackEdge>,
+    pub lines: Vec<TransitLine>,
+    pub trains: Vec<Train>,
+    pub passengers: Vec<Passenger>,
     pub revision: u64,
     pub last_event: Option<String>,
 }
@@ -261,6 +272,7 @@ pub struct GameState {
     pub world: World,
     pub city: CityState,
     pub infrastructure: InfrastructureState,
+    pub operations: OperationsState,
     pub budget_mode: BudgetMode,
     pub goal_key: String,
     pub money: f64,
@@ -310,6 +322,7 @@ impl GameState {
             world,
             city: CityState::empty(),
             infrastructure: InfrastructureState::default(),
+            operations: OperationsState::default(),
             budget_mode,
             goal_key: goal_key.to_owned(),
             money: starting_budget,
@@ -331,7 +344,7 @@ impl GameState {
         let game_hour = (elapsed_minutes % 24) as u32;
         let game_day = elapsed_minutes / 24;
         GameSnapshot {
-            version: 2,
+            version: 3,
             seed: self.seed,
             map_key: self.map_key.clone(),
             map_label: self.map_preset.label.clone(),
@@ -358,6 +371,9 @@ impl GameState {
             stations: self.infrastructure.stations.clone(),
             track_nodes: self.infrastructure.nodes.clone(),
             track_edges: self.infrastructure.edges.clone(),
+            lines: self.operations.lines.clone(),
+            trains: self.operations.trains.clone(),
+            passengers: passengers_for_snapshot(&self.operations),
             revision: self.revision,
             last_event: self.last_event.clone(),
         }
@@ -671,6 +687,8 @@ impl GameState {
             .infrastructure
             .commit_edge(&plan, to_node_id, total_cost);
         let resolved_mode = edge.resolved_mode;
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
         self.sync_stats();
         self.last_event = Some(format!(
             "轨道建成：{:.2} km，结构 {}，总费用 ¥{:.1}M",
@@ -734,6 +752,177 @@ impl GameState {
         Ok(())
     }
 
+    pub fn create_line(&mut self, name: &str, color: &str) -> u32 {
+        let line_id = self.operations.create_line(name, color);
+        self.last_event = Some(format!(
+            "已创建线路 #{line_id}，请在地图上依次添加站点或经由节点"
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        self.sync_stats();
+        line_id
+    }
+
+    pub fn add_line_waypoint(
+        &mut self,
+        line_id: u32,
+        node_id: u32,
+    ) -> Result<LineMutationOutcome, GameError> {
+        let outcome = self.operations.add_line_waypoint(
+            line_id,
+            node_id,
+            &mut self.infrastructure,
+            &self.config,
+        )?;
+        self.sync_stats();
+        self.last_event = Some(if outcome.valid {
+            format!(
+                "线路 #{line_id} 已更新，共 {} 个路径点",
+                outcome.waypoint_count
+            )
+        } else {
+            format!(
+                "线路 #{line_id} 已更新：{}",
+                outcome
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "等待继续添加路径点".to_owned())
+            )
+        });
+        self.revision = self.revision.wrapping_add(1);
+        Ok(outcome)
+    }
+
+    pub fn remove_last_line_waypoint(
+        &mut self,
+        line_id: u32,
+    ) -> Result<LineMutationOutcome, GameError> {
+        let outcome = self.operations.remove_last_line_waypoint(
+            line_id,
+            &mut self.infrastructure,
+            &self.config,
+        )?;
+        self.sync_stats();
+        self.last_event = Some(format!("已删除线路 #{line_id} 的最后一个路径点"));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(outcome)
+    }
+
+    pub fn clear_line(&mut self, line_id: u32) -> Result<LineMutationOutcome, GameError> {
+        let outcome = self.operations.clear_line_waypoints(
+            line_id,
+            &mut self.infrastructure,
+            &self.config,
+        )?;
+        self.sync_stats();
+        self.last_event = Some(format!("线路 #{line_id} 已清空"));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(outcome)
+    }
+
+    pub fn set_line_loop(
+        &mut self,
+        line_id: u32,
+        closed_loop: bool,
+    ) -> Result<LineMutationOutcome, GameError> {
+        let outcome = self.operations.set_line_loop(
+            line_id,
+            closed_loop,
+            &mut self.infrastructure,
+            &self.config,
+        )?;
+        self.sync_stats();
+        self.last_event = Some(if closed_loop {
+            format!("线路 #{line_id} 已闭合为环线")
+        } else {
+            format!("线路 #{line_id} 已改为折返运行")
+        });
+        self.revision = self.revision.wrapping_add(1);
+        Ok(outcome)
+    }
+
+    pub fn set_line_service(
+        &mut self,
+        line_id: u32,
+        composition: &str,
+        train_count: u32,
+    ) -> Result<ServicePlan, GameError> {
+        let composition = TrainComposition::parse(composition)?;
+        let plan = self.operations.plan_line_service(
+            line_id,
+            composition,
+            train_count,
+            &self.infrastructure,
+            &self.config,
+        )?;
+        if plan.cost_delta > 0.0 {
+            self.spend(plan.cost_delta)?;
+        } else if plan.cost_delta < 0.0 && self.budget_mode == BudgetMode::Budget {
+            self.money += -plan.cost_delta;
+        }
+        self.operations
+            .apply_line_service(&plan, &self.infrastructure, &self.config)?;
+        self.sync_stats();
+        self.last_event = Some(format!(
+            "线路 #{line_id} 配置 {} × {} 列，资金变动 ¥{:.1}M",
+            plan.composition.label(),
+            plan.train_count,
+            plan.cost_delta / 1_000_000.0
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(plan)
+    }
+
+    pub fn set_line_platform(
+        &mut self,
+        line_id: u32,
+        station_id: u32,
+        track: u8,
+    ) -> Result<(), GameError> {
+        self.operations
+            .set_line_platform(line_id, station_id, track, &mut self.infrastructure)?;
+        self.last_event = Some(format!(
+            "线路 #{line_id} 在车站 #{station_id} 调整到股道 {}",
+            track + 1
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn set_edge_direction(&mut self, edge_id: u32, direction: &str) -> Result<(), GameError> {
+        let direction = match direction {
+            "bidirectional" => EdgeDirection::Bidirectional,
+            "forward" => EdgeDirection::Forward,
+            "backward" => EdgeDirection::Backward,
+            _ => return Err(GameError::UnknownEdgeDirection(direction.to_owned())),
+        };
+        if !self.infrastructure.set_edge_direction(edge_id, direction) {
+            return Err(GameError::InvalidConstruction(format!(
+                "轨道段 {edge_id} 不存在"
+            )));
+        }
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
+        self.last_event = Some(format!("轨道段 #{edge_id} 的运行方向已更新"));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn set_edge_priority(&mut self, edge_id: u32, priority: u8) -> Result<(), GameError> {
+        if !self.infrastructure.set_edge_priority(edge_id, priority) {
+            return Err(GameError::InvalidConstruction(format!(
+                "轨道段 {edge_id} 不存在"
+            )));
+        }
+        self.operations
+            .rebuild_all_routes(&mut self.infrastructure, &self.config);
+        self.last_event = Some(format!(
+            "轨道段 #{edge_id} 道岔优先级设为 {}",
+            priority.min(5)
+        ));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
     pub fn advance_ms(&mut self, delta_ms: u64) -> bool {
         let clamped = delta_ms.min(10_000);
         self.accumulator_ms = self.accumulator_ms.saturating_add(clamped);
@@ -769,6 +958,28 @@ impl GameState {
         if game_day > self.city.last_growth_day {
             self.growth_step(game_day);
         }
+        let report = step_operations(
+            &mut self.operations,
+            &self.city,
+            &self.infrastructure,
+            &self.config,
+            &self.world,
+            FIXED_STEP_MS as f64 / 1_000.0,
+            self.elapsed_ms,
+        );
+        if report.fare_revenue > 0.0 {
+            self.money += report.fare_revenue;
+        }
+        self.sync_stats();
+        if report.completed_trips > 0 || report.new_passengers > 0 {
+            if report.completed_trips > 0 {
+                self.last_event = Some(format!(
+                    "完成 {} 次出行，票款收入 ¥{:.0}，平均候车 {:.0}s",
+                    report.completed_trips, report.fare_revenue, report.average_wait_seconds
+                ));
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     fn growth_step(&mut self, game_day: u64) {
@@ -797,7 +1008,18 @@ impl GameState {
                 service_weight: 1.0
                     + station.line_capacity as f64 * 0.08
                     + station.total_tracks as f64 * 0.04
-                    + station.assigned_lines.len() as f64 * 0.10,
+                    + station.assigned_lines.len() as f64 * 0.10
+                    + self
+                        .operations
+                        .lines
+                        .iter()
+                        .filter(|line| {
+                            line.valid
+                                && line.train_count > 0
+                                && line.stop_station_ids.contains(&station.id)
+                        })
+                        .count() as f64
+                        * 0.18,
             })
             .collect()
     }
@@ -861,10 +1083,13 @@ impl GameState {
             .iter()
             .map(|objective| {
                 let current = self.objective_value(&objective.kind);
-                let completed = match objective.comparison.as_str() {
+                let mut completed = match objective.comparison.as_str() {
                     "atMost" => current <= objective.target,
                     _ => current >= objective.target,
                 };
+                if objective.kind == "averageWaitSeconds" && self.operations.completed_trips == 0 {
+                    completed = false;
+                }
                 ObjectiveProgress {
                     kind: objective.kind.clone(),
                     target: objective.target,
@@ -883,9 +1108,38 @@ impl GameState {
         }
     }
 
+    fn served_population(&self) -> u32 {
+        let active_stations: Vec<(f64, f64)> = self
+            .infrastructure
+            .stations
+            .iter()
+            .filter(|station| {
+                self.operations.lines.iter().any(|line| {
+                    line.valid
+                        && line.train_count > 0
+                        && line.stop_station_ids.contains(&station.id)
+                })
+            })
+            .map(|station| (station.x_m, station.y_m))
+            .collect();
+        if active_stations.is_empty() {
+            return 0;
+        }
+        self.city
+            .buildings
+            .iter()
+            .filter(|building| {
+                active_stations
+                    .iter()
+                    .any(|(x, y)| (building.x_m - x).hypot(building.y_m - y) <= 1_200.0)
+            })
+            .map(|building| building.residents)
+            .sum()
+    }
+
     fn objective_value(&self, kind: &str) -> f64 {
         match kind {
-            "servedPopulation" => self.stats.population as f64,
+            "servedPopulation" => self.served_population() as f64,
             "hospitalCoverage" => self.stats.hospital_coverage,
             "completedTrips" => self.stats.completed_trips as f64,
             "averageWaitSeconds" => self.stats.average_wait_seconds,
@@ -927,6 +1181,15 @@ impl GameState {
         self.stats.stations = self.infrastructure.stations.len() as u32;
         self.stats.track_edges = self.infrastructure.edges.len() as u32;
         self.stats.track_nodes = self.infrastructure.nodes.len() as u32;
+        self.stats.lines = self.operations.lines.len() as u32;
+        self.stats.trains = self.operations.trains.len() as u32;
+        self.stats.active_passengers = self.operations.passengers.len() as u32;
+        self.stats.completed_trips = self.operations.completed_trips;
+        self.stats.average_wait_seconds = if self.operations.completed_trips > 0 {
+            self.operations.total_wait_seconds / self.operations.completed_trips as f64
+        } else {
+            0.0
+        };
     }
 }
 
@@ -1259,5 +1522,187 @@ mod tests {
             .heading_rad
             .unwrap();
         assert!((heading.to_degrees() - 35.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn line_service_moves_trains_and_completes_passenger_trips() {
+        let mut state = GameState::new(83, "local", "unlimited", "sandbox").unwrap();
+        let site_id = state
+            .world
+            .candidates
+            .iter()
+            .find_map(|candidate| {
+                state
+                    .preview_station(&station_request(
+                        "始发站",
+                        candidate.x_m,
+                        candidate.y_m,
+                        StationForm::Ground,
+                        "island2",
+                        8,
+                        4,
+                    ))
+                    .ok()
+                    .filter(|quote| quote.valid)
+                    .map(|_| candidate.id)
+            })
+            .expect("应存在可建站候选点");
+        state.settle(site_id).unwrap();
+        let site = state.settlement.clone().unwrap();
+        state.survey_circle(site.x_m, site.y_m, 2_500.0).unwrap();
+        let first = state
+            .build_station(&station_request(
+                "始发站",
+                site.x_m,
+                site.y_m,
+                StationForm::Ground,
+                "island2",
+                8,
+                4,
+            ))
+            .unwrap();
+
+        let directions = [
+            (1.0, 0.0),
+            (0.707, 0.707),
+            (0.0, 1.0),
+            (-0.707, 0.707),
+            (-1.0, 0.0),
+            (-0.707, -0.707),
+            (0.0, -1.0),
+            (0.707, -0.707),
+        ];
+        let mut second_node = None;
+        'search: for distance in [420.0, 620.0, 820.0, 1_020.0] {
+            for (dx, dy) in directions {
+                let x = site.x_m + dx * distance;
+                let y = site.y_m + dy * distance;
+                if x < 300.0
+                    || y < 300.0
+                    || x > state.world.width_m - 300.0
+                    || y > state.world.width_m - 300.0
+                {
+                    continue;
+                }
+                let station_request =
+                    station_request("终点站", x, y, StationForm::Ground, "island2", 8, 4);
+                let quote = state.preview_station(&station_request).unwrap();
+                if !quote.valid {
+                    continue;
+                }
+                let second = state.build_station(&station_request).unwrap();
+                let track_request = track_request(
+                    first.node_id,
+                    x,
+                    y,
+                    Some(second.node_id),
+                    StructureMode::Ground,
+                );
+                let track_quote = state.preview_track(&track_request).unwrap();
+                if track_quote.valid {
+                    state.build_track(&track_request).unwrap();
+                    second_node = Some(second.node_id);
+                    break 'search;
+                }
+            }
+        }
+        let second_node = second_node.expect("聚落附近应能建设一对可直连的地面站");
+
+        let line_id = state.create_line("测试线", "");
+        state.add_line_waypoint(line_id, first.node_id).unwrap();
+        let route = state.add_line_waypoint(line_id, second_node).unwrap();
+        assert!(route.valid, "线路应形成有效路径: {:?}", route.error);
+        assert_eq!(
+            state
+                .operations
+                .line(line_id)
+                .unwrap()
+                .stop_station_ids
+                .len(),
+            2
+        );
+        state.set_line_service(line_id, "8A", 2).unwrap();
+        assert_eq!(state.operations.trains.len(), 2);
+        assert!(state
+            .operations
+            .trains
+            .iter()
+            .all(|train| train.capacity == 2_480));
+        let start_positions: Vec<(f64, f64)> = state
+            .operations
+            .trains
+            .iter()
+            .map(|train| (train.x_m, train.y_m))
+            .collect();
+
+        for _ in 0..120 {
+            state.advance_ms(1_000);
+        }
+        assert!(state
+            .operations
+            .trains
+            .iter()
+            .zip(start_positions)
+            .any(|(train, (x, y))| (train.x_m - x).hypot(train.y_m - y) > 50.0));
+        assert!(
+            state.operations.completed_trips > 0,
+            "列车应实际运送并发完成乘客出行"
+        );
+        assert!(state.stats.completed_trips > 0);
+        assert!(state.operations.passengers.len() <= 1_200);
+    }
+
+    #[test]
+    fn line_capacity_is_enforced_independently_of_platform_tracks() {
+        let mut state = GameState::new(97, "local", "unlimited", "sandbox").unwrap();
+        let candidate = state
+            .world
+            .candidates
+            .iter()
+            .find(|candidate| {
+                state
+                    .preview_station(&station_request(
+                        "短站台",
+                        candidate.x_m,
+                        candidate.y_m,
+                        StationForm::Ground,
+                        "side2",
+                        4,
+                        1,
+                    ))
+                    .is_ok_and(|quote| quote.valid)
+            })
+            .unwrap()
+            .clone();
+        state.settle(candidate.id).unwrap();
+        let station = state
+            .build_station(&station_request(
+                "短站台",
+                candidate.x_m,
+                candidate.y_m,
+                StationForm::Ground,
+                "side2",
+                4,
+                1,
+            ))
+            .unwrap();
+        let line_a = state.create_line("甲线", "");
+        let line_b = state.create_line("乙线", "");
+        state.add_line_waypoint(line_a, station.node_id).unwrap();
+        assert!(matches!(
+            state.add_line_waypoint(line_b, station.node_id),
+            Err(GameError::Operation(
+                crate::operations::OperationError::StationLineCapacity { .. }
+            ))
+        ));
+        assert_eq!(
+            state
+                .infrastructure
+                .station(station.station_id)
+                .unwrap()
+                .assigned_lines
+                .len(),
+            1
+        );
     }
 }

@@ -8,7 +8,7 @@ import { Application, Container, Graphics, Sprite, Text, Texture } from "pixi.js
 
 type MapKey = "local" | "metro";
 type BudgetMode = "budget" | "unlimited";
-type ToolMode = "settle" | "station" | "track" | "survey" | "inspect" | "pan";
+type ToolMode = "settle" | "station" | "track" | "line" | "survey" | "inspect" | "pan";
 type StationForm = "ground" | "elevated" | "underground";
 type StructureMode = "auto" | "ground" | "elevated" | "tunnel";
 type ViewMode = "surface" | "geology";
@@ -82,6 +82,82 @@ interface TrackEdge {
   cost: number;
   pierCount: number;
   piers: TrackPoint[];
+  direction: "bidirectional" | "forward" | "backward";
+  priority: number;
+}
+
+interface TrainComposition {
+  cars: number;
+  trainType: "a" | "b";
+}
+
+interface LineWaypoint {
+  nodeId: number;
+  stationId: number | null;
+}
+
+interface TransitLine {
+  id: number;
+  name: string;
+  color: string;
+  waypoints: LineWaypoint[];
+  closedLoop: boolean;
+  routeNodes: number[];
+  routeEdges: number[];
+  stopStationIds: number[];
+  stopRouteIndices: number[];
+  routeLengthM: number;
+  trainComposition: TrainComposition | null;
+  trainCount: number;
+  headwayS: number;
+  valid: boolean;
+  error: string | null;
+}
+
+interface Train {
+  id: number;
+  lineId: number;
+  composition: TrainComposition;
+  compositionLabel: string;
+  capacity: number;
+  maxSpeedMps: number;
+  atNodeIndex: number;
+  fromIndex: number;
+  toIndex: number;
+  progressM: number;
+  direction: number;
+  currentEdgeId: number | null;
+  speedMps: number;
+  dwellRemainingS: number;
+  pendingStopProcessing: boolean;
+  blocked: boolean;
+  passengerIds: number[];
+  xM: number;
+  yM: number;
+  headingRad: number;
+}
+
+interface Passenger {
+  id: number;
+  originBuildingId: number;
+  destinationBuildingId: number;
+  originXM: number;
+  originYM: number;
+  destinationXM: number;
+  destinationYM: number;
+  xM: number;
+  yM: number;
+  plan: Array<{
+    lineId: number;
+    boardStationId: number;
+    alightStationId: number;
+    rideTimeS: number;
+  }>;
+  legIndex: number;
+  finalStationId: number;
+  destinationWalkS: number;
+  state: { type: string; station_id?: number; train_id?: number };
+  waitingS: number;
 }
 
 interface SiteCandidate {
@@ -150,6 +226,9 @@ interface GameSnapshot {
   stations: Station[];
   trackNodes: TrackNode[];
   trackEdges: TrackEdge[];
+  lines: TransitLine[];
+  trains: Train[];
+  passengers: Passenger[];
   revision: number;
   lastEvent: string | null;
 }
@@ -217,6 +296,20 @@ interface TrackQuote {
   tunnelLayer: number | null;
 }
 
+interface SaveRecord {
+  id: string;
+  name: string;
+  savedAt: number;
+  seed: number;
+  mapKey: MapKey;
+  mapLabel: string;
+  gameDay: number;
+  population: number;
+  money: number;
+  fundsUnlimited: boolean;
+  bytes: ArrayBuffer;
+}
+
 interface ProbeCell {
   cellX: number;
   cellY: number;
@@ -265,12 +358,42 @@ const surveyRadiusInput = byId<HTMLInputElement>("survey-radius");
 const surveyRadiusLabel = byId<HTMLElement>("survey-radius-label");
 const surveyQuoteCard = byId<HTMLDivElement>("survey-quote");
 const cellInfo = byId<HTMLDivElement>("cell-info");
+const edgeControls = byId<HTMLDivElement>("edge-controls");
+const edgeControlTitle = byId<HTMLElement>("edge-control-title");
+const edgeDirectionSelect = byId<HTMLSelectElement>("edge-direction");
+const edgePrioritySelect = byId<HTMLSelectElement>("edge-priority");
 const statusMessage = byId<HTMLSpanElement>("status-message");
 const statusCoordinates = byId<HTMLSpanElement>("status-coordinates");
 const statMoney = byId<HTMLElement>("stat-money");
 const statDate = byId<HTMLElement>("stat-date");
 const statSurvey = byId<HTMLElement>("stat-survey");
+const statOperations = byId<HTMLElement>("stat-operations");
+const operationsPanel = byId<HTMLElement>("operations-panel");
+const newLineButton = byId<HTMLButtonElement>("new-line-button");
+const lineList = byId<HTMLDivElement>("line-list");
+const lineEditor = byId<HTMLDivElement>("line-editor");
+const lineColorDot = byId<HTMLElement>("line-color-dot");
+const lineEditorName = byId<HTMLElement>("line-editor-name");
+const clearLineButton = byId<HTMLButtonElement>("clear-line-button");
+const lineWaypointList = byId<HTMLOListElement>("line-waypoint-list");
+const undoLineWaypointButton = byId<HTMLButtonElement>("undo-line-waypoint");
+const lineLoopCheckbox = byId<HTMLInputElement>("line-loop-checkbox");
+const lineCompositionSelect = byId<HTMLSelectElement>("line-composition");
+const lineTrainCountInput = byId<HTMLInputElement>("line-train-count");
+const applyLineServiceButton = byId<HTMLButtonElement>("apply-line-service");
+const lineServiceQuote = byId<HTMLDivElement>("line-service-quote");
+const platformAssignmentList = byId<HTMLDivElement>("platform-assignment-list");
 const toast = byId<HTMLDivElement>("toast");
+const saveButton = byId<HTMLButtonElement>("save-button");
+const saveModal = byId<HTMLDivElement>("save-modal");
+const closeSaveModalButton = byId<HTMLButtonElement>("close-save-modal");
+const currentSaveNameInput = byId<HTMLInputElement>("current-save-name");
+const quickSaveButton = byId<HTMLButtonElement>("quick-save-button");
+const saveAsNewButton = byId<HTMLButtonElement>("save-as-new-button");
+const shareSeedButton = byId<HTMLButtonElement>("share-seed-button");
+const saveList = byId<HTMLDivElement>("save-list");
+const shareCodeInput = byId<HTMLInputElement>("share-code-input");
+const applyShareCodeButton = byId<HTMLButtonElement>("apply-share-code");
 
 let rules: RulesConfig;
 let game: SwiftMetroGame | null = null;
@@ -287,6 +410,8 @@ let currentQuote: SurveyQuote | null = null;
 let currentStationQuote: StationQuote | null = null;
 let currentTrackQuote: TrackQuote | null = null;
 let currentProbe: ProbeCell | null = null;
+let selectedLineId: number | null = null;
+let selectedEdgeId: number | null = null;
 let hoverWorld: { x: number; y: number } | null = null;
 let lastQuoteAt = 0;
 let lastStationQuoteAt = 0;
@@ -296,6 +421,12 @@ let lastSnapshotAt = 0;
 let lastFrameAt = performance.now();
 let lastRevision = -1;
 let toastTimer = 0;
+let currentSaveId: string | null = null;
+let currentSaveName = "我的城市";
+let lastAutosaveAt = performance.now();
+let savingPromise: Promise<void> | null = null;
+let goalAnnounced = false;
+let saveDbPromise: Promise<IDBDatabase> | null = null;
 
 let app: Application;
 let worldLayer: Container;
@@ -368,6 +499,7 @@ function updateHud(): void {
   const month = Math.floor(snapshot.gameDay / 30) + 1;
   statDate.textContent = `${month}月${dayWithinMonth + 1}日 ${String(snapshot.gameHour).padStart(2, "0")}:00`;
   statSurvey.textContent = `${(snapshot.survey.coverage * 100).toFixed(1)}%`;
+  statOperations.textContent = `${snapshot.stats.trains} 车 · ${snapshot.stats.activePassengers} 客`;
   statusMessage.textContent = snapshot.lastEvent ?? "地图已就绪";
   surveyRadiusLabel.textContent = `${surveyRadiusM} m`;
 }
@@ -377,10 +509,20 @@ function refreshSnapshot(force = false): void {
     return;
   }
   snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+  if (
+    snapshot.goal.objectives.length > 0 &&
+    snapshot.goal.completed &&
+    !goalAnnounced
+  ) {
+    goalAnnounced = true;
+    showToast(`场景目标完成：${snapshot.goal.label}`);
+  }
   updateHud();
   if (force || snapshot.revision !== lastRevision) {
     lastRevision = snapshot.revision;
     renderInfoPanels();
+    redrawOverlay();
+  } else if (snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0) {
     redrawOverlay();
   }
 }
@@ -391,23 +533,28 @@ function renderInfoPanels(): void {
   }
   const showStation = activeTool === "station";
   const showTrack = activeTool === "track";
+  const showLine = activeTool === "line";
   const showSurvey = activeTool === "survey";
   const showInspect = activeTool === "inspect";
   stationPanel.hidden = !showStation;
   trackPanel.hidden = !showTrack;
+  operationsPanel.hidden = !showLine;
   surveyPanel.hidden = !showSurvey;
   inspectPanel.hidden = !showInspect;
-  settlementPanel.hidden = showStation || showTrack || showSurvey || showInspect;
+  settlementPanel.hidden = showStation || showTrack || showLine || showSurvey || showInspect;
 
   if (showStation) {
     updateStationQuoteCard();
   } else if (showTrack) {
     updateNodeHeadingControl();
     updateTrackQuoteCard();
+  } else if (showLine) {
+    renderOperationsPanel();
   } else if (showSurvey) {
     updateSurveyQuoteCard();
   } else if (showInspect) {
     renderCellInfo(currentProbe);
+    renderEdgeControls();
   } else if (snapshot.settlement) {
     renderSettlementSummary(snapshot.settlement);
   } else {
@@ -477,6 +624,11 @@ function renderSettlementSummary(settlement: SettlementState): void {
         <div><strong>${stats.stations}</strong><span>车站</span></div>
         <div><strong>${stats.trackEdges}</strong><span>轨道段</span></div>
         <div><strong>${Math.round(stats.hospitalCoverage * 100)}%</strong><span>医疗覆盖</span></div>
+      </div>
+      <div class="station-metrics">
+        <div><strong>${stats.lines}</strong><span>线路</span></div>
+        <div><strong>${stats.trains}</strong><span>列车</span></div>
+        <div><strong>${stats.completedTrips}</strong><span>完成出行</span></div>
       </div>`
     : "";
   candidateList.innerHTML = `
@@ -570,6 +722,60 @@ function renderCellInfo(probe: ProbeCell | null): void {
   cellInfo.innerHTML = html;
 }
 
+function distanceToSegment(point: TrackPoint, a: TrackPoint, b: TrackPoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared <= 1e-9) {
+    return Math.hypot(point.x - a.x, point.y - a.y);
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared),
+  );
+  return Math.hypot(point.x - (a.x + dx * t), point.y - (a.y + dy * t));
+}
+
+function findNearestEdge(point: TrackPoint, maxDistanceM = 190): TrackEdge | null {
+  if (!snapshot) {
+    return null;
+  }
+  let best: TrackEdge | null = null;
+  let bestDistance = maxDistanceM;
+  for (const edge of snapshot.trackEdges) {
+    const points = edgeCurve(edge);
+    if (!points) {
+      continue;
+    }
+    let edgeDistance = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < points.length - 1; index += 1) {
+      edgeDistance = Math.min(
+        edgeDistance,
+        distanceToSegment(point, points[index], points[index + 1]),
+      );
+    }
+    if (edgeDistance < bestDistance) {
+      bestDistance = edgeDistance;
+      best = edge;
+    }
+  }
+  return best;
+}
+
+function renderEdgeControls(): void {
+  const edge =
+    selectedEdgeId === null
+      ? undefined
+      : snapshot?.trackEdges.find((candidate) => candidate.id === selectedEdgeId);
+  edgeControls.hidden = !edge;
+  if (!edge) {
+    return;
+  }
+  edgeControlTitle.textContent = `轨道段 #${edge.id} · ${modeLabel(edge.resolvedMode)}`;
+  edgeDirectionSelect.value = edge.direction;
+  edgePrioritySelect.value = String(edge.priority);
+}
+
 function cubicPoint(p0: TrackPoint, c1: TrackPoint, c2: TrackPoint, p3: TrackPoint, t: number): TrackPoint {
   const u = 1 - t;
   const a = u * u * u;
@@ -642,6 +848,11 @@ function strokePolyline(
   graphics.stroke({ color, width, alpha, cap: "round", join: "round" });
 }
 
+function colorNumber(hex: string): number {
+  const parsed = Number.parseInt(hex.replace("#", ""), 16);
+  return Number.isFinite(parsed) ? parsed : 0xe2553f;
+}
+
 function redrawOverlay(): void {
   if (!overlayGraphics || !snapshot) {
     return;
@@ -696,6 +907,34 @@ function redrawOverlay(): void {
     }
   }
 
+  for (const line of snapshot.lines) {
+    if (!line.valid) {
+      continue;
+    }
+    const lineColour = colorNumber(line.color);
+    for (const edgeId of line.routeEdges) {
+      const edge = snapshot.trackEdges.find((candidate) => candidate.id === edgeId);
+      if (!edge) {
+        continue;
+      }
+      const points = edgeCurve(edge);
+      if (!points) {
+        continue;
+      }
+      strokePolyline(overlayGraphics, points, 0xffffff, 42, 0.72);
+      strokePolyline(overlayGraphics, points, lineColour, 27, 0.96);
+    }
+  }
+
+  if (activeTool === "inspect" && selectedEdgeId !== null) {
+    const selected = snapshot.trackEdges.find((edge) => edge.id === selectedEdgeId);
+    const points = selected ? edgeCurve(selected) : null;
+    if (points) {
+      strokePolyline(overlayGraphics, points, 0xf8f4e9, 124, 0.72);
+      strokePolyline(overlayGraphics, points, 0xe2553f, 54, 0.96);
+    }
+  }
+
   const degree = new Map<number, number>();
   for (const edge of snapshot.trackEdges) {
     degree.set(edge.fromNodeId, (degree.get(edge.fromNodeId) ?? 0) + 1);
@@ -739,6 +978,92 @@ function redrawOverlay(): void {
       overlayGraphics
         .circle(node.xM, node.yM, 290)
         .stroke({ color: 0xe2553f, width: 42, alpha: 0.94 });
+    }
+  }
+
+  if (activeTool === "line" && hoverWorld) {
+    const node = nearestTrackNode(hoverWorld, 380);
+    if (node) {
+      const line = snapshot.lines.find((candidate) => candidate.id === selectedLineId);
+      overlayGraphics
+        .circle(node.xM, node.yM, 330)
+        .stroke({ color: line ? colorNumber(line.color) : 0xe2553f, width: 48, alpha: 0.9 });
+    }
+  }
+
+  for (const train of snapshot.trains) {
+    const line = snapshot.lines.find((candidate) => candidate.id === train.lineId);
+    const trainColour = line ? colorNumber(line.color) : 0x17252c;
+    overlayGraphics
+      .circle(train.xM, train.yM, 145)
+      .fill({ color: trainColour, alpha: 0.98 })
+      .stroke({ color: 0xffffff, width: 34, alpha: 0.96 });
+    overlayGraphics
+      .circle(train.xM, train.yM, 70)
+      .fill({ color: 0xf8f4e9, alpha: 0.96 });
+    if (train.blocked) {
+      overlayGraphics
+        .circle(train.xM, train.yM, 205)
+        .stroke({ color: 0xe2553f, width: 28, alpha: 0.88 });
+    }
+  }
+
+  const waitingByStation = new Map<number, number>();
+  const pedestrianStride =
+    snapshot.passengers.length > 240 ? 3 : snapshot.passengers.length > 130 ? 2 : 1;
+  for (const passenger of snapshot.passengers) {
+    if (passenger.state.type === "onTrain") {
+      continue;
+    }
+    if (
+      (passenger.state.type === "waiting" || passenger.state.type === "transferring") &&
+      passenger.state.station_id !== undefined
+    ) {
+      waitingByStation.set(
+        passenger.state.station_id,
+        (waitingByStation.get(passenger.state.station_id) ?? 0) + 1,
+      );
+      continue;
+    }
+    if (passenger.id % pedestrianStride !== 0) {
+      continue;
+    }
+    overlayGraphics
+      .circle(passenger.xM, passenger.yM, 36)
+      .fill({ color: 0xf8f4e9, alpha: 0.95 })
+      .stroke({ color: 0x17252c, width: 14, alpha: 0.72 });
+  }
+  for (const [stationId, count] of waitingByStation) {
+    const station = snapshot.stations.find((candidate) => candidate.id === stationId);
+    if (!station) {
+      continue;
+    }
+    const visibleDots = Math.min(count, 8);
+    for (let index = 0; index < visibleDots; index += 1) {
+      const angle = (index / 8) * Math.PI * 2 - Math.PI / 2;
+      overlayGraphics
+        .circle(
+          station.xM + Math.cos(angle) * 285,
+          station.yM + Math.sin(angle) * 285,
+          48,
+        )
+        .fill({ color: 0xf8f4e9, alpha: 0.96 })
+        .stroke({ color: 0x17252c, width: 18, alpha: 0.78 });
+    }
+    if (count > 8) {
+      const label = new Text({
+        text: `${count} 人候车`,
+        style: {
+          fontFamily: "Segoe UI, sans-serif",
+          fontSize: 118,
+          fontWeight: "700",
+          fill: 0x17252c,
+          stroke: { color: 0xf8f4e9, width: 24 },
+        },
+      });
+      label.anchor.set(0.5, 0);
+      label.position.set(station.xM, station.yM + 350);
+      overlayLabels.addChild(label);
     }
   }
 
@@ -904,6 +1229,7 @@ function setTool(tool: ToolMode): void {
   syncToolButtons();
   if (tool !== "inspect") {
     currentProbe = null;
+    selectedEdgeId = null;
   }
   renderInfoPanels();
   redrawOverlay();
@@ -1071,6 +1397,7 @@ function onPointerMove(event: PointerEvent): void {
   if (
     activeTool === "station" ||
     activeTool === "track" ||
+    activeTool === "line" ||
     activeTool === "survey" ||
     activeTool === "settle"
   ) {
@@ -1117,10 +1444,15 @@ function onPointerDown(event: PointerEvent): void {
     buildStationAtCursor();
   } else if (activeTool === "track") {
     performTrackClick();
+  } else if (activeTool === "line") {
+    addLineWaypointAtCursor();
   } else if (activeTool === "survey") {
     performSurvey();
   } else if (activeTool === "inspect") {
+    selectedEdgeId = findNearestEdge(world)?.id ?? null;
+    renderEdgeControls();
     requestProbe(true);
+    redrawOverlay();
   }
 }
 
@@ -1151,6 +1483,286 @@ function onWheel(event: WheelEvent): void {
   applyCamera();
 }
 
+const SAVE_DB_NAME = "swiftmetro-saves";
+const SAVE_STORE_NAME = "saves";
+
+function openSaveDb(): Promise<IDBDatabase> {
+  if (saveDbPromise) {
+    return saveDbPromise;
+  }
+  saveDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open(SAVE_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(SAVE_STORE_NAME)) {
+        database.createObjectStore(SAVE_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("无法打开存档数据库"));
+  });
+  return saveDbPromise;
+}
+
+function requestResult<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB 请求失败"));
+  });
+}
+
+async function readSaves(): Promise<SaveRecord[]> {
+  const database = await openSaveDb();
+  const transaction = database.transaction(SAVE_STORE_NAME, "readonly");
+  const records = await requestResult(
+    transaction.objectStore(SAVE_STORE_NAME).getAll() as IDBRequest<SaveRecord[]>,
+  );
+  return records.sort((a, b) => b.savedAt - a.savedAt);
+}
+
+async function putSave(record: SaveRecord): Promise<void> {
+  const database = await openSaveDb();
+  const transaction = database.transaction(SAVE_STORE_NAME, "readwrite");
+  await requestResult(transaction.objectStore(SAVE_STORE_NAME).put(record));
+}
+
+async function deleteSaveRecord(id: string): Promise<void> {
+  const database = await openSaveDb();
+  const transaction = database.transaction(SAVE_STORE_NAME, "readwrite");
+  await requestResult(transaction.objectStore(SAVE_STORE_NAME).delete(id));
+}
+
+function saveConfigurationText(): string | null {
+  if (!snapshot) {
+    return null;
+  }
+  return JSON.stringify(
+    {
+      seed: snapshot.seed,
+      mapKey: snapshot.mapKey,
+      budgetMode: snapshot.budgetMode,
+      goalKey: snapshot.goal.key,
+    },
+    null,
+    2,
+  );
+}
+
+async function saveCurrentToSlot(createNew: boolean, silent = false): Promise<void> {
+  if (!game || !snapshot) {
+    if (!silent) {
+      showToast("当前没有可保存的城市", "error");
+    }
+    return;
+  }
+  if (savingPromise) {
+    await savingPromise;
+    return;
+  }
+  savingPromise = (async () => {
+    const enteredName = currentSaveNameInput.value.trim();
+    const baseName = enteredName || currentSaveName || snapshot.mapLabel;
+    const name = createNew && currentSaveId ? `${baseName} · 副本` : baseName;
+    const id =
+      createNew || currentSaveId === null
+        ? `save-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`
+        : currentSaveId;
+    const raw = game!.save_bytes();
+    const bytes = raw.buffer.slice(
+      raw.byteOffset,
+      raw.byteOffset + raw.byteLength,
+    ) as ArrayBuffer;
+    const record: SaveRecord = {
+      id,
+      name,
+      savedAt: Date.now(),
+      seed: snapshot!.seed,
+      mapKey: snapshot!.mapKey,
+      mapLabel: snapshot!.mapLabel,
+      gameDay: snapshot!.gameDay,
+      population: snapshot!.stats.population,
+      money: snapshot!.money,
+      fundsUnlimited: snapshot!.fundsUnlimited,
+      bytes,
+    };
+    await putSave(record);
+    currentSaveId = id;
+    currentSaveName = name;
+    currentSaveNameInput.value = name;
+    lastAutosaveAt = performance.now();
+    if (!saveModal.hidden) {
+      await renderSaveList();
+    }
+    if (!silent) {
+      showToast(`已保存“${name}”`);
+    }
+  })();
+  try {
+    await savingPromise;
+  } catch (error) {
+    if (!silent) {
+      showToast(`保存失败：${errorMessage(error)}`, "error");
+    }
+  } finally {
+    savingPromise = null;
+  }
+}
+
+async function loadSaveRecord(record: SaveRecord): Promise<void> {
+  try {
+    const loaded = SwiftMetroGame.load(new Uint8Array(record.bytes));
+    if (game) {
+      game.free();
+    }
+    game = loaded;
+    snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+    surfacePixels = null;
+    geologyPixels = null;
+    currentQuote = null;
+    currentStationQuote = null;
+    currentTrackQuote = null;
+    trackStartNodeId = null;
+    selectedLineId = null;
+    selectedEdgeId = null;
+    currentProbe = null;
+    hoverWorld = null;
+    simulationCarry = 0;
+    lastRevision = -1;
+    viewMode = "surface";
+    trackMode = "auto";
+    currentSaveId = record.id;
+    currentSaveName = record.name;
+    currentSaveNameInput.value = record.name;
+    goalAnnounced = snapshot.goal.completed;
+    document.querySelectorAll<HTMLButtonElement>("#view-controls button").forEach((button) => {
+      button.classList.toggle("active", button.dataset.view === "surface");
+    });
+    document.querySelectorAll<HTMLButtonElement>("#track-modes button").forEach((button) => {
+      button.classList.toggle("active", button.dataset.mode === "auto");
+    });
+    setSpeed(0);
+    fitMap();
+    applyCurrentTerrain();
+    refreshSnapshot(true);
+    setTool(snapshot.lines.length > 0 ? "line" : "inspect");
+    closeSaveModal();
+    lastAutosaveAt = performance.now();
+    showToast(`已读取存档“${record.name}”`);
+  } catch (error) {
+    showToast(`读取失败：${errorMessage(error)}`, "error");
+  }
+}
+
+async function renderSaveList(): Promise<void> {
+  try {
+    const records = await readSaves();
+    saveList.replaceChildren();
+    if (records.length === 0) {
+      saveList.innerHTML = `<p class="muted">还没有本地存档。完成聚落选址后，游戏会自动创建并更新存档。</p>`;
+      return;
+    }
+    for (const record of records) {
+      const row = document.createElement("div");
+      row.className = `save-item${record.id === currentSaveId ? " current" : ""}`;
+      const savedAt = new Date(record.savedAt).toLocaleString("zh-CN", {
+        hour12: false,
+      });
+      const money = record.fundsUnlimited ? "∞" : formatMoney(record.money, false);
+      const info = document.createElement("div");
+      info.innerHTML = `
+        <strong>${escapeHtml(record.name)}${record.id === currentSaveId ? " · 当前" : ""}</strong>
+        <small>${escapeHtml(record.mapLabel)} · 种子 ${record.seed} · 第 ${record.gameDay + 1} 日<br />人口 ${record.population} · 资金 ${money} · ${savedAt}</small>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "save-actions";
+      const loadButton = document.createElement("button");
+      loadButton.type = "button";
+      loadButton.textContent = "读取";
+      loadButton.addEventListener("click", () => void loadSaveRecord(record));
+      const deleteButton = document.createElement("button");
+      deleteButton.type = "button";
+      deleteButton.className = "danger";
+      deleteButton.textContent = "删除";
+      deleteButton.addEventListener("click", () => {
+        if (!window.confirm(`确认删除存档“${record.name}”吗？`)) {
+          return;
+        }
+        void deleteSaveRecord(record.id).then(async () => {
+          if (currentSaveId === record.id) {
+            currentSaveId = null;
+          }
+          await renderSaveList();
+          showToast("存档已删除");
+        });
+      });
+      actions.append(loadButton, deleteButton);
+      row.append(info, actions);
+      saveList.append(row);
+    }
+  } catch (error) {
+    saveList.innerHTML = `<p class="hint">无法读取浏览器存档：${escapeHtml(errorMessage(error))}</p>`;
+  }
+}
+
+function openSaveModal(): void {
+  currentSaveNameInput.value = currentSaveName;
+  saveModal.hidden = false;
+  void renderSaveList();
+}
+
+function closeSaveModal(): void {
+  saveModal.hidden = true;
+}
+
+async function copySeedConfiguration(): Promise<void> {
+  const text = saveConfigurationText();
+  if (!text) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("种子配置已复制到剪贴板");
+  } catch {
+    showToast(`无法访问剪贴板，配置为：${text.replaceAll("\n", " ")}`, "error");
+  }
+}
+
+function applyShareCode(): void {
+  try {
+    const parsed = JSON.parse(shareCodeInput.value) as {
+      seed?: number;
+      mapKey?: string;
+      budgetMode?: string;
+      goalKey?: string;
+    };
+    if (Number.isFinite(parsed.seed)) {
+      seedInput.value = String(parsed.seed);
+    }
+    if (parsed.mapKey === "local" || parsed.mapKey === "metro") {
+      const input = document.querySelector<HTMLInputElement>(
+        `input[name="map"][value="${parsed.mapKey}"]`,
+      );
+      if (input) {
+        input.checked = true;
+      }
+    }
+    if (parsed.budgetMode === "budget" || parsed.budgetMode === "unlimited") {
+      const input = document.querySelector<HTMLInputElement>(
+        `input[name="budget"][value="${parsed.budgetMode}"]`,
+      );
+      if (input) {
+        input.checked = true;
+      }
+    }
+    if (parsed.goalKey && rules.goals[parsed.goalKey]) {
+      goalSelect.value = parsed.goalKey;
+    }
+    shareCodeInput.value = "";
+    showToast("已应用种子配置");
+  } catch (error) {
+    showToast(`分享码无效：${errorMessage(error)}`, "error");
+  }
+}
 function populateRulesUi(): void {
   goalSelect.replaceChildren();
   for (const [key, goal] of Object.entries(rules.goals)) {
@@ -1194,9 +1806,6 @@ function openNewGameModal(): void {
 }
 
 function closeNewGameModal(): void {
-  if (!game) {
-    return;
-  }
   modal.classList.add("closing");
   window.setTimeout(() => {
     modal.hidden = true;
@@ -1222,6 +1831,9 @@ async function startNewGame(): Promise<void> {
   await nextPaint();
 
   try {
+    if (game && currentSaveId) {
+      await saveCurrentToSlot(false, true);
+    }
     const nextGame = new SwiftMetroGame(seed, mapKey, budgetMode, goalKey);
     if (game) {
       game.free();
@@ -1234,13 +1846,24 @@ async function startNewGame(): Promise<void> {
     currentStationQuote = null;
     currentTrackQuote = null;
     trackStartNodeId = null;
+    selectedLineId = null;
+    selectedEdgeId = null;
     currentProbe = null;
     hoverWorld = null;
     simulationCarry = 0;
     lastRevision = -1;
     viewMode = "surface";
+    trackMode = "auto";
+    currentSaveId = null;
+    currentSaveName = `${snapshot.mapLabel} ${snapshot.seed}`;
+    currentSaveNameInput.value = currentSaveName;
+    goalAnnounced = false;
+    lastAutosaveAt = performance.now();
     document.querySelectorAll<HTMLButtonElement>("#view-controls button").forEach((button) => {
       button.classList.toggle("active", button.dataset.view === "surface");
+    });
+    document.querySelectorAll<HTMLButtonElement>("#track-modes button").forEach((button) => {
+      button.classList.toggle("active", button.dataset.mode === "auto");
     });
     setSpeed(0);
     fitMap();
@@ -1330,13 +1953,96 @@ function bindUi(): void {
     }
   });
 
+  newLineButton.addEventListener("click", createNewLine);
+  clearLineButton.addEventListener("click", () => {
+    if (!game || selectedLineId === null) {
+      return;
+    }
+    try {
+      game.clear_line_json(selectedLineId);
+      refreshSnapshot(true);
+      renderOperationsPanel();
+      redrawOverlay();
+      showToast(`线路 #${selectedLineId} 已清空`);
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    }
+  });
+  undoLineWaypointButton.addEventListener("click", () => {
+    if (!game || selectedLineId === null) {
+      return;
+    }
+    try {
+      game.remove_last_line_waypoint_json(selectedLineId);
+      refreshSnapshot(true);
+      renderOperationsPanel();
+      redrawOverlay();
+      showToast(`已撤销线路 #${selectedLineId} 的末路径点`);
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    }
+  });
+  lineLoopCheckbox.addEventListener("change", () => {
+    if (!game || selectedLineId === null) {
+      return;
+    }
+    try {
+      game.set_line_loop_json(selectedLineId, lineLoopCheckbox.checked);
+      refreshSnapshot(true);
+      renderOperationsPanel();
+      redrawOverlay();
+    } catch (error) {
+      lineLoopCheckbox.checked = !lineLoopCheckbox.checked;
+      showToast(errorMessage(error), "error");
+    }
+  });
+  applyLineServiceButton.addEventListener("click", applyLineService);
+  edgeDirectionSelect.addEventListener("change", () => {
+    if (!game || selectedEdgeId === null) {
+      return;
+    }
+    try {
+      game.set_edge_direction(selectedEdgeId, edgeDirectionSelect.value);
+      refreshSnapshot(true);
+      renderEdgeControls();
+      redrawOverlay();
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    }
+  });
+  edgePrioritySelect.addEventListener("change", () => {
+    if (!game || selectedEdgeId === null) {
+      return;
+    }
+    try {
+      game.set_edge_priority(selectedEdgeId, Number(edgePrioritySelect.value));
+      refreshSnapshot(true);
+      renderEdgeControls();
+      redrawOverlay();
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    }
+  });
+
+  saveButton.addEventListener("click", openSaveModal);
+  closeSaveModalButton.addEventListener("click", closeSaveModal);
+  quickSaveButton.addEventListener("click", () => void saveCurrentToSlot(false));
+  saveAsNewButton.addEventListener("click", () => void saveCurrentToSlot(true));
+  shareSeedButton.addEventListener("click", () => void copySeedConfiguration());
+  currentSaveNameInput.addEventListener("input", () => {
+    currentSaveName = currentSaveNameInput.value;
+  });
+  applyShareCodeButton.addEventListener("click", applyShareCode);
+
   window.addEventListener("resize", fitMap);
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
       return;
     }
-    if (!modal.hidden) {
+    if (!saveModal.hidden) {
+      closeSaveModal();
+    } else if (!modal.hidden) {
       closeNewGameModal();
     } else if (activeTool === "track" && trackStartNodeId !== null) {
       cancelTrackDrawing();
@@ -1399,9 +2105,19 @@ function animate(now: number): void {
         game.advance_ms(wholeMilliseconds);
       }
     }
-    if (now - lastSnapshotAt > 125) {
+    const snapshotInterval =
+      snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0 ? 60 : 125;
+    if (now - lastSnapshotAt > snapshotInterval) {
       lastSnapshotAt = now;
       refreshSnapshot();
+    }
+    if (
+      snapshot.settlement &&
+      !savingPromise &&
+      now - lastAutosaveAt > 15_000
+    ) {
+      lastAutosaveAt = now;
+      void saveCurrentToSlot(false, true);
     }
   }
   requestAnimationFrame(animate);
@@ -1418,6 +2134,11 @@ async function bootstrap(): Promise<void> {
   updateCursor();
   statusMessage.textContent = `Rust 模拟内核 v${version} 已加载，请创建新城市`;
   openNewGameModal();
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    void navigator.serviceWorker.register("./sw.js").catch(() => {
+      // PWA offline shell is optional; the game still runs normally without registration.
+    });
+  }
   requestAnimationFrame(animate);
 }
 
@@ -1707,6 +2428,201 @@ function performTrackClick(): void {
     redrawOverlay();
     showToast(
       `轨道段 #${outcome.edgeId} 建成：${modeLabel(outcome.resolvedMode)}，${(outcome.lengthM / 1000).toFixed(2)} km，花费 ${formatMoney(outcome.totalCost, false)}`,
+    );
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+
+
+
+
+function lineWaypointLabel(waypoint: LineWaypoint): string {
+  if (waypoint.stationId !== null) {
+    const station = snapshot?.stations.find((candidate) => candidate.id === waypoint.stationId);
+    return station ? `车站：${station.name}` : `车站 #${waypoint.stationId}`;
+  }
+  return `经由节点 #${waypoint.nodeId}`;
+}
+
+function platformLabel(station: Station, track: number): string {
+  const group = station.platformGroups.find((candidate) => candidate.tracks.includes(track));
+  if (!group) {
+    return `股道 ${track + 1}`;
+  }
+  const kind = group.kind === "island" ? "岛式月台" : "侧式月台";
+  const level = group.level > 0 ? ` · L${group.level + 1}` : "";
+  return `${kind} ${group.id + 1} · 股道 ${track + 1}${level}`;
+}
+
+function renderOperationsPanel(): void {
+  if (!snapshot) {
+    return;
+  }
+  if (selectedLineId !== null && !snapshot.lines.some((line) => line.id === selectedLineId)) {
+    selectedLineId = null;
+  }
+  lineList.replaceChildren();
+  for (const line of snapshot.lines) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `line-item${line.id === selectedLineId ? " active" : ""}`;
+    const status = line.valid
+      ? line.trainCount > 0
+        ? `${line.trainCount} 列 · 间隔 ${line.headwayS.toFixed(0)}s`
+        : "待配置列车"
+      : "编辑中";
+    button.innerHTML = `
+      <span class="line-swatch" style="background:${escapeHtml(line.color)}"></span>
+      <span>
+        <strong>${escapeHtml(line.name)}</strong>
+        <small>${line.stopStationIds.length} 站 · ${line.waypoints.length} 路径点</small>
+      </span>
+      <span class="line-item-status${line.error ? " error" : ""}">${escapeHtml(status)}</span>
+    `;
+    button.addEventListener("click", () => {
+      selectedLineId = line.id;
+      renderOperationsPanel();
+      redrawOverlay();
+    });
+    lineList.append(button);
+  }
+  if (snapshot.lines.length === 0) {
+    lineList.innerHTML = `<p class="muted">还没有线路。点击“新建线路”，然后在地图上依次点击车站或经由节点。</p>`;
+  }
+
+  const line = snapshot.lines.find((candidate) => candidate.id === selectedLineId);
+  lineEditor.hidden = !line;
+  if (!line) {
+    return;
+  }
+  lineColorDot.style.background = line.color;
+  lineEditorName.textContent = `${line.name} · #${line.id}`;
+  lineLoopCheckbox.checked = line.closedLoop;
+  if (line.trainComposition) {
+    lineCompositionSelect.value = `${line.trainComposition.cars}${line.trainComposition.trainType.toUpperCase()}`;
+  }
+  if (line.trainCount > 0) {
+    lineTrainCountInput.value = String(line.trainCount);
+  }
+  lineWaypointList.replaceChildren();
+  for (const waypoint of line.waypoints) {
+    const item = document.createElement("li");
+    item.textContent = lineWaypointLabel(waypoint);
+    lineWaypointList.append(item);
+  }
+  if (line.waypoints.length === 0) {
+    lineWaypointList.innerHTML = `<li>点击地图上的车站或自由节点开始布线</li>`;
+  }
+
+  const bad = !line.valid && line.waypoints.length >= 2;
+  lineServiceQuote.classList.toggle("bad", bad);
+  if (line.error) {
+    lineServiceQuote.innerHTML = `<span>线路状态</span><strong>不可运行</strong><span>${escapeHtml(line.error)}</span>`;
+  } else if (line.trainCount > 0 && line.trainComposition) {
+    lineServiceQuote.innerHTML = `
+      <span>${line.trainComposition.cars}${line.trainComposition.trainType.toUpperCase()} × ${line.trainCount} 列</span>
+      <strong>间隔约 ${line.headwayS.toFixed(0)}s</strong>
+      <span>线路长度 ${(line.routeLengthM / 1000).toFixed(2)} km · ${line.stopStationIds.length} 个停靠站</span>
+    `;
+  } else {
+    lineServiceQuote.innerHTML = `<span>线路已成形，请选择 8A / 6A / 4A / 8B / 6B / 4B 编组并购置列车</span>`;
+  }
+
+  platformAssignmentList.replaceChildren();
+  for (const stationId of line.stopStationIds) {
+    const station = snapshot.stations.find((candidate) => candidate.id === stationId);
+    if (!station) {
+      continue;
+    }
+    const row = document.createElement("label");
+    row.className = "platform-row";
+    const name = document.createElement("span");
+    name.textContent = station.name;
+    const select = document.createElement("select");
+    const currentTrack =
+      station.assignedLines.find((assignment) => assignment.lineId === line.id)?.track ?? 0;
+    for (let track = 0; track < station.totalTracks; track += 1) {
+      const option = document.createElement("option");
+      option.value = String(track);
+      option.textContent = platformLabel(station, track);
+      select.append(option);
+    }
+    select.value = String(currentTrack);
+    select.addEventListener("change", () => {
+      try {
+        game?.set_line_platform(line.id, station.id, Number(select.value));
+        refreshSnapshot(true);
+        renderOperationsPanel();
+        redrawOverlay();
+      } catch (error) {
+        showToast(errorMessage(error), "error");
+      }
+    });
+    row.append(name, select);
+    platformAssignmentList.append(row);
+  }
+}
+
+function createNewLine(): void {
+  if (!game || !snapshot?.settlement) {
+    showToast("请先建立初始聚落，再创建线路", "error");
+    return;
+  }
+  const lineId = game.create_line("", "");
+  selectedLineId = lineId;
+  refreshSnapshot(true);
+  renderOperationsPanel();
+  redrawOverlay();
+  showToast(`已创建线路 #${lineId}，请在地图上依次添加车站或经由节点`);
+}
+
+function addLineWaypointAtCursor(): void {
+  if (!game || !snapshot || !hoverWorld) {
+    return;
+  }
+  if (selectedLineId === null) {
+    showToast("请先在右侧新建或选择一条线路", "error");
+    return;
+  }
+  const node = nearestTrackNode(hoverWorld, 380);
+  if (!node) {
+    showToast("请点击已有车站或自由轨道节点作为路径点", "error");
+    return;
+  }
+  try {
+    const outcome = JSON.parse(
+      game.add_line_waypoint_json(selectedLineId, node.id),
+    ) as { valid: boolean; error: string | null; waypointCount: number };
+    refreshSnapshot(true);
+    renderOperationsPanel();
+    redrawOverlay();
+    if (!outcome.valid && outcome.error) {
+      showToast(outcome.error, "error");
+    } else {
+      showToast(`线路 #${selectedLineId} 已添加路径点 ${outcome.waypointCount}`);
+    }
+  } catch (error) {
+    showToast(errorMessage(error), "error");
+  }
+}
+
+function applyLineService(): void {
+  if (!game || !snapshot || selectedLineId === null) {
+    return;
+  }
+  const count = Math.max(0, Math.min(30, Math.round(Number(lineTrainCountInput.value) || 0)));
+  lineTrainCountInput.value = String(count);
+  try {
+    const plan = JSON.parse(
+      game.set_line_service_json(selectedLineId, lineCompositionSelect.value, count),
+    ) as { trainCount: number; costDelta: number };
+    refreshSnapshot(true);
+    renderOperationsPanel();
+    redrawOverlay();
+    const direction = plan.costDelta >= 0 ? "支出" : "回笼";
+    showToast(
+      `线路 #${selectedLineId} 现有 ${plan.trainCount} 列车，资金${direction} ${formatMoney(Math.abs(plan.costDelta), false)}`,
     );
   } catch (error) {
     showToast(errorMessage(error), "error");
