@@ -25,34 +25,34 @@ const MAX_DEMAND_BATCH_PER_STEP: usize = 64;
 const DEMAND_STATION_SHORTLIST: usize = 8;
 const DEMAND_ROUTED_STATIONS: usize = 3;
 const LINE_PALETTE_SIZE: u32 = 128;
-const LINE_COLUMNS: [&str; 8] = [
-    "#e2553f", "#e19a32", "#2f8f83", "#3975b7", "#8b63b0", "#d6678b", "#668f4d", "#4d6b72",
-];
 const LINE_FAMILIES: [(f64, f64, f64); 8] = [
-    (0.022_494_888, 0.737_556_561, 0.566_666_667),
-    (0.099_047_619, 0.744_680_851, 0.539_215_686),
-    (0.479_166_667, 0.505_263_158, 0.372_549_020),
-    (0.587_301_587, 0.525_000_000, 0.470_588_235),
-    (0.753_246_753, 0.327_659_574, 0.539_215_686),
-    (0.945_945_946, 0.575_129_534, 0.621_568_627),
-    (0.270_202_020, 0.300_000_000, 0.431_372_549),
-    (0.531_531_532, 0.193_717_277, 0.374_509_804),
+    (0.022_222_222, 0.42, 0.52),
+    (0.100_000_000, 0.44, 0.50),
+    (0.480_555_556, 0.32, 0.44),
+    (0.586_111_111, 0.32, 0.49),
+    (0.752_777_778, 0.26, 0.52),
+    (0.944_444_444, 0.34, 0.55),
+    (0.269_444_444, 0.26, 0.45),
+    (0.538_888_889, 0.22, 0.45),
 ];
-const LINE_LIGHT_DELTAS: [f64; 15] = [
-    -0.14, -0.10, -0.06, -0.02, 0.02, 0.06, 0.10, 0.14, -0.12, -0.08, -0.04, 0.04, 0.08, 0.12, 0.16,
+const LINE_LIGHT_DELTAS: [f64; 16] = [
+    0.0, -0.07, 0.07, -0.12, 0.12, -0.04, 0.04, -0.10, 0.10, -0.02, 0.02, 0.08, -0.08, 0.14, -0.14,
+    0.05,
 ];
-const LINE_HUE_SHIFTS: [f64; 15] = [
-    -6.0, 6.0, -4.0, 4.0, -7.0, 7.0, -3.0, 3.0, -5.0, 5.0, 0.0, -2.0, 2.0, -8.0, 8.0,
+const LINE_SAT_SCALES: [f64; 16] = [
+    1.0, 0.80, 0.80, 0.65, 0.65, 1.10, 1.10, 0.90, 0.90, 0.72, 0.72, 0.60, 0.60, 0.55, 0.55, 0.85,
 ];
-const LINE_SAT_SCALES: [f64; 4] = [0.80, 0.92, 1.0, 1.08];
-const LINE_EXTRA_SATURATIONS: [f64; 4] = [0.36, 0.44, 0.32, 0.40];
-const LINE_EXTRA_LIGHTNESSES: [f64; 4] = [0.44, 0.52, 0.38, 0.48];
+const LINE_HUE_SHIFTS: [f64; 16] = [
+    0.0, -3.0, 3.0, -2.0, 2.0, -4.0, 4.0, -1.0, 1.0, -3.0, 3.0, -2.0, 2.0, -4.0, 4.0, 0.0,
+];
+const LINE_EXTRA_SATURATIONS: [f64; 4] = [0.22, 0.28, 0.20, 0.26];
+const LINE_EXTRA_LIGHTNESSES: [f64; 4] = [0.42, 0.50, 0.37, 0.46];
 
 fn line_palette_colour(index: u32) -> String {
     if index >= LINE_PALETTE_SIZE {
         let extra = index - LINE_PALETTE_SIZE;
         let hue = ((extra as f64 * 137.507_764 + 18.0).rem_euclid(360.0)) / 360.0;
-        let slot = extra as usize % 4;
+        let slot = extra as usize % LINE_EXTRA_SATURATIONS.len();
         let (r, g, b) = hsl_to_rgb(
             hue,
             LINE_EXTRA_SATURATIONS[slot],
@@ -60,17 +60,12 @@ fn line_palette_colour(index: u32) -> String {
         );
         return format!("#{r:02x}{g:02x}{b:02x}");
     }
-    let family = index as usize % LINE_COLUMNS.len();
-    if index < LINE_COLUMNS.len() as u32 {
-        return LINE_COLUMNS[family].to_owned();
-    }
-    let variant = 1 + (index as usize - LINE_COLUMNS.len()) / LINE_COLUMNS.len();
-    let slot = (variant - 1).min(LINE_LIGHT_DELTAS.len() - 1);
+    let family = index as usize % LINE_FAMILIES.len();
+    let variant = (index as usize / LINE_FAMILIES.len()).min(LINE_LIGHT_DELTAS.len() - 1);
     let (hue, saturation, lightness) = LINE_FAMILIES[family];
-    let adjusted_lightness = (lightness + LINE_LIGHT_DELTAS[slot]).clamp(0.26, 0.62);
-    let adjusted_saturation =
-        (saturation * LINE_SAT_SCALES[slot % LINE_SAT_SCALES.len()]).clamp(0.10, 0.52);
-    let adjusted_hue = (hue + LINE_HUE_SHIFTS[slot] / 360.0).rem_euclid(1.0);
+    let adjusted_lightness = (lightness + LINE_LIGHT_DELTAS[variant]).clamp(0.34, 0.65);
+    let adjusted_saturation = (saturation * LINE_SAT_SCALES[variant]).clamp(0.12, 0.46);
+    let adjusted_hue = (hue + LINE_HUE_SHIFTS[variant] / 360.0).rem_euclid(1.0);
     let (r, g, b) = hsl_to_rgb(adjusted_hue, adjusted_saturation, adjusted_lightness);
     format!("#{r:02x}{g:02x}{b:02x}")
 }
@@ -501,16 +496,20 @@ impl OperationsState {
     }
 
     pub fn ensure_unique_line_colours(&mut self) {
+        let palette: BTreeSet<String> = (0..LINE_PALETTE_SIZE).map(line_palette_colour).collect();
         let mut seen = BTreeSet::new();
-        let mut has_duplicate = false;
+        let mut needs_normalize = false;
         for line in &self.lines {
             let normalized = line.color.trim().to_ascii_lowercase();
-            if normalized.is_empty() || !seen.insert(normalized) {
-                has_duplicate = true;
+            if normalized.is_empty()
+                || !seen.insert(normalized.clone())
+                || !palette.contains(&normalized)
+            {
+                needs_normalize = true;
                 break;
             }
         }
-        if !has_duplicate {
+        if !needs_normalize {
             return;
         }
         let mut used = BTreeSet::new();
@@ -2561,6 +2560,8 @@ mod tests {
             .collect();
         assert_eq!(unique.len(), 128);
 
+        assert_eq!(operations.lines[0].color, "#b85f51");
+
         operations.lines[1].color = operations.lines[0].color.clone();
         operations.ensure_unique_line_colours();
         let repaired: std::collections::BTreeSet<_> = operations
@@ -2569,6 +2570,16 @@ mod tests {
             .map(|line| line.color.clone())
             .collect();
         assert_eq!(repaired.len(), 128);
+
+        operations.lines[0].color = "#e2553f".to_owned();
+        operations.ensure_unique_line_colours();
+        assert_ne!(operations.lines[0].color, "#e2553f");
+        let migrated: std::collections::BTreeSet<_> = operations
+            .lines
+            .iter()
+            .map(|line| line.color.clone())
+            .collect();
+        assert_eq!(migrated.len(), 128);
     }
 
     #[test]
