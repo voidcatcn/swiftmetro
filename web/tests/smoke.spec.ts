@@ -358,6 +358,13 @@ test("saves to IndexedDB, reloads the city, and accepts shared seed configuratio
   await expect(page.locator("#settlement-panel")).toBeVisible();
   await expect(page.locator("#settlement-panel h2")).not.toHaveText("选择初始聚落");
 
+  await page.locator("#main-menu-button").click();
+  await expect(page.locator("#main-menu")).toBeVisible();
+  await expect(page.locator("#continue-game-button")).toBeEnabled();
+  await expect(page.locator("#continue-save-label")).toContainText("存档测试");
+  await page.locator("#continue-game-button").click();
+  await expect(page.locator("#main-menu")).toBeHidden();
+
   await page.locator("#new-game-button").click();
   await page.locator("#share-code-input").fill(
     JSON.stringify({

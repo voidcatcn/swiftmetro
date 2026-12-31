@@ -1931,6 +1931,27 @@ function showMainMenu(): void {
 function hideMainMenu(): void {
   mainMenu.hidden = true;
 }
+
+async function returnToMainMenu(): Promise<void> {
+  if (!game || !snapshot) {
+    showMainMenu();
+    return;
+  }
+  keysDown.clear();
+  setSpeed(0);
+  refreshSnapshot(false);
+  trackAngleDrag = null;
+  currentQuote = null;
+  currentStationQuote = null;
+  currentTrackQuote = null;
+  currentProbe = null;
+  hoverWorld = null;
+  updateCursor();
+  if (snapshot.settlement || currentSaveId) {
+    await saveCurrentToSlot(false, true);
+  }
+  showMainMenu();
+}
 async function putSave(record: SaveRecord): Promise<void> {
   const database = await openSaveDb();
   const transaction = database.transaction(SAVE_STORE_NAME, "readwrite");
@@ -2317,6 +2338,9 @@ function bindUi(): void {
   });
   document.querySelectorAll<HTMLButtonElement>("#view-controls button").forEach((button) => {
     button.addEventListener("click", () => setView(button.dataset.view as ViewMode));
+  });
+  byId<HTMLButtonElement>("main-menu-button").addEventListener("click", () => {
+    void returnToMainMenu();
   });
   byId<HTMLButtonElement>("new-game-button").addEventListener("click", openNewGameModal);
   byId<HTMLButtonElement>("close-modal").addEventListener("click", closeNewGameModal);
