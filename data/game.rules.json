@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "mapPresets": {
+    "local": {
+      "label": "本地城市",
+      "widthMeters": 12800,
+      "gridSize": 512,
+      "cellMeters": 25
+    },
+    "metro": {
+      "label": "大都市",
+      "widthMeters": 25600,
+      "gridSize": 1024,
+      "cellMeters": 25
+    }
+  },
+  "geology": {
+    "seaLevel": 0.30,
+    "lakeLevel": 0.335,
+    "riverAccumulationBase": 560,
+    "minTunnelStability": 0.58,
+    "maxTunnelWater": 0.55,
+    "rocks": [
+      {
+        "id": "alluvium",
+        "name": "冲积土",
+        "color": "#b8ad8c",
+        "hardness": 0.08,
+        "baseStability": 0.18,
+        "permeability": 0.90,
+        "caveRisk": 0.0,
+        "tunnelable": false
+      },
+      {
+        "id": "sand",
+        "name": "饱和砂层",
+        "color": "#d8c58e",
+        "hardness": 0.12,
+        "baseStability": 0.22,
+        "permeability": 0.86,
+        "caveRisk": 0.0,
+        "tunnelable": false
+      },
+      {
+        "id": "clay",
+        "name": "软黏土",
+        "color": "#a99f8a",
+        "hardness": 0.15,
+        "baseStability": 0.30,
+        "permeability": 0.46,
+        "caveRisk": 0.0,
+        "tunnelable": false
+      },
+      {
+        "id": "shale",
+        "name": "页岩",
+        "color": "#6b7278",
+        "hardness": 0.45,
+        "baseStability": 0.62,
+        "permeability": 0.26,
+        "caveRisk": 0.0,
+        "tunnelable": true
+      },
+      {
+        "id": "sandstone",
+        "name": "砂岩",
+        "color": "#b08a64",
+        "hardness": 0.55,
+        "baseStability": 0.68,
+        "permeability": 0.36,
+        "caveRisk": 0.08,
+        "tunnelable": true
+      },
+      {
+        "id": "conglomerate",
+        "name": "砾岩",
+        "color": "#8e7867",
+        "hardness": 0.72,
+        "baseStability": 0.74,
+        "permeability": 0.42,
+        "caveRisk": 0.04,
+        "tunnelable": true
+      },
+      {
+        "id": "limestone",
+        "name": "石灰岩",
+        "color": "#9ca79c",
+        "hardness": 0.68,
+        "baseStability": 0.76,
+        "permeability": 0.30,
+        "caveRisk": 0.56,
+        "tunnelable": true
+      },
+      {
+        "id": "granite",
+        "name": "花岗岩",
+        "color": "#8e8f95",
+        "hardness": 0.92,
+        "baseStability": 0.91,
+        "permeability": 0.08,
+        "caveRisk": 0.0,
+        "tunnelable": true
+      },
+      {
+        "id": "basalt",
+        "name": "玄武岩",
+        "color": "#575d66",
+        "hardness": 0.87,
+        "baseStability": 0.88,
+        "permeability": 0.10,
+        "caveRisk": 0.02,
+        "tunnelable": true
+      }
+    ]
+  },
+  "survey": {
+    "baseCost": 80000,
+    "costPerSquareKilometre": 18000,
+    "minRadiusMeters": 300,
+    "maxRadiusMeters": 2500
+  },
+  "economy": {
+    "startingBudget": 80000000,
+    "fare": 4,
+    "monthlySubsidy": 1200000,
+    "surveyCostMultiplier": 1.0
+  },
+  "trains": {
+    "a": {
+      "label": "A 型车",
+      "widthMeters": 3.0,
+      "capacityPerCar": 310,
+      "speedMetersPerSecond": 82,
+      "costPerCar": 7500000
+    },
+    "b": {
+      "label": "B 型车",
+      "widthMeters": 2.8,
+      "capacityPerCar": 240,
+      "speedMetersPerSecond": 76,
+      "costPerCar": 5600000
+    }
+  },
+  "goals": {
+    "sandbox": {
+      "label": "纯沙盒",
+      "objectives": []
+    },
+    "first-city": {
+      "label": "初具规模",
+      "objectives": [
+        { "type": "servedPopulation", "target": 3000 },
+        { "type": "hospitalCoverage", "target": 0.65 }
+      ]
+    },
+    "commuter-network": {
+      "label": "通勤网络",
+      "objectives": [
+        { "type": "completedTrips", "target": 1200 },
+        { "type": "averageWaitSeconds", "comparison": "atMost", "target": 180 }
+      ]
+    }
+  }
+}

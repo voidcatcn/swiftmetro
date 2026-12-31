@@ -1,0 +1,15 @@
+[package]
+name = "swiftmetro-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+swiftmetro-core = { path = "../swiftmetro-core" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true

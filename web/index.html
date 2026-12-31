@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#15242b" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>SwiftMetro — 地质地铁建造模拟</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="canvas-host" aria-label="SwiftMetro 地图"></div>
+
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark"></span>
+          <div>
+            <strong>SWIFTMETRO</strong>
+            <small>地质地铁建造模拟</small>
+          </div>
+        </div>
+        <div class="top-stats" id="top-stats">
+          <div class="stat"><span>资金</span><strong id="stat-money">—</strong></div>
+          <div class="stat"><span>日期</span><strong id="stat-date">—</strong></div>
+          <div class="stat"><span>已探测</span><strong id="stat-survey">—</strong></div>
+        </div>
+        <div class="top-actions">
+          <div class="segmented" id="speed-controls" aria-label="模拟速度">
+            <button data-speed="0" class="active">暂停</button>
+            <button data-speed="1">1×</button>
+            <button data-speed="2">2×</button>
+            <button data-speed="4">4×</button>
+            <button data-speed="8">8×</button>
+          </div>
+          <div class="segmented" id="view-controls" aria-label="地图视图">
+            <button data-view="surface" class="active">地表</button>
+            <button data-view="geology">地质调查</button>
+          </div>
+          <button class="primary-button" id="new-game-button">新游戏</button>
+        </div>
+      </header>
+
+      <aside class="toolbar" aria-label="地图工具">
+        <button class="tool active" data-tool="settle" title="选择初始聚落">
+          <span class="tool-icon">⌂</span><span>定居</span>
+        </button>
+        <button class="tool" data-tool="survey" title="区域地质探测">
+          <span class="tool-icon">◎</span><span>探测</span>
+        </button>
+        <button class="tool" data-tool="inspect" title="查看地形">
+          <span class="tool-icon">＋</span><span>查看</span>
+        </button>
+        <button class="tool" data-tool="pan" title="平移地图">
+          <span class="tool-icon">✥</span><span>平移</span>
+        </button>
+      </aside>
+
+      <aside class="info-panel">
+        <section id="settlement-panel">
+          <p class="eyebrow">开局选址</p>
+          <h2>选择初始聚落</h2>
+          <p class="muted">地形与种子已生成。点击地图上的候选标记，或从下方列表选择。</p>
+          <div id="candidate-list" class="candidate-list"></div>
+        </section>
+
+        <section id="survey-panel" hidden>
+          <p class="eyebrow">地下信息</p>
+          <h2>区域地质探测</h2>
+          <p class="muted">地表始终可见；断层、含水层与深部岩层需要探测。</p>
+          <label class="range-row" for="survey-radius">
+            <span>探测半径</span>
+            <strong id="survey-radius-label">800 m</strong>
+          </label>
+          <input id="survey-radius" type="range" min="300" max="2500" step="50" value="800" />
+          <div class="quote-card" id="survey-quote">
+            <span>将鼠标移到地图上预览费用</span>
+          </div>
+          <p class="hint">点击地图立即完成探测并揭示该圆形区域，已探明部分不会重复收费。</p>
+        </section>
+
+        <section id="inspect-panel" hidden>
+          <p class="eyebrow">地形信息</p>
+          <h2>网格读数</h2>
+          <div id="cell-info" class="cell-info">
+            <p class="muted">移动鼠标查看所在网格。</p>
+          </div>
+        </section>
+
+        <section class="legend">
+          <p class="eyebrow">图例</p>
+          <div class="legend-grid">
+            <span><i style="background:#6391b3"></i>水体</span>
+            <span><i style="background:#d8c696"></i>沙地</span>
+            <span><i style="background:#c2bc9d"></i>土壤</span>
+            <span><i style="background:#8e8f95"></i>裸岩</span>
+            <span><i style="background:#575d66"></i>山体</span>
+            <span><i style="background:#25313a"></i>未探明地下</span>
+          </div>
+        </section>
+      </aside>
+
+      <footer class="statusbar">
+        <span class="status-dot"></span>
+        <span id="status-message">正在准备地图引擎…</span>
+        <span class="status-coordinates" id="status-coordinates"></span>
+      </footer>
+
+      <div class="modal-backdrop" id="new-game-modal">
+        <form class="modal-card" id="new-game-form">
+          <div class="modal-heading">
+            <div>
+              <p class="eyebrow">SWIFTMETRO</p>
+              <h1>创建新城市</h1>
+            </div>
+            <button type="button" class="icon-button" id="close-modal" aria-label="关闭">×</button>
+          </div>
+
+          <label class="field">
+            <span>地图种子</span>
+            <input id="seed-input" name="seed" type="number" min="0" max="4294967295" value="20261231" />
+          </label>
+
+          <fieldset class="choice-group">
+            <legend>地图尺度</legend>
+            <label class="choice-card">
+              <input type="radio" name="map" value="local" checked />
+              <span><strong>本地城市</strong><small>12.8 × 12.8 km · 512 × 512 网格</small></span>
+            </label>
+            <label class="choice-card">
+              <input type="radio" name="map" value="metro" />
+              <span><strong>大都市</strong><small>25.6 × 25.6 km · 1024 × 1024 网格</small></span>
+            </label>
+          </fieldset>
+
+          <fieldset class="choice-group">
+            <legend>资金模式</legend>
+            <label class="choice-card">
+              <input type="radio" name="budget" value="budget" checked />
+              <span><strong>预算模式</strong><small>探测与建设受资金约束，不强制破产</small></span>
+            </label>
+            <label class="choice-card">
+              <input type="radio" name="budget" value="unlimited" />
+              <span><strong>无限资金沙盒</strong><small>保留地质与成本展示，不限制支付</small></span>
+            </label>
+          </fieldset>
+
+          <label class="field">
+            <span>场景目标</span>
+            <select id="goal-select" name="goal">
+              <option value="sandbox">纯沙盒</option>
+              <option value="first-city">初具规模</option>
+              <option value="commuter-network">通勤网络</option>
+            </select>
+          </label>
+
+          <button type="submit" class="start-button">生成地图并开始</button>
+        </form>
+      </div>
+
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+
+
