@@ -1,7 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::city::{Building, BuildingKind, CityState};
@@ -160,7 +162,7 @@ pub struct Train {
     pub heading_rad: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum PassengerState {
     WalkingToStation {
@@ -191,6 +193,86 @@ pub enum PassengerState {
         to_x_m: f64,
         to_y_m: f64,
     },
+}
+
+// `#[serde(tag = "type")]` 保持快照 JSON 的内部标签结构，但 bincode 无法为这种枚举
+// 派生反序列化。bincode 实际写入“标签字符串 + 变体字段”，这里按固定上限读取，
+// 既兼容现有存档，也保持 JSON 输出不变。
+const PASSENGER_STATE_MAX_FIELDS: usize = 8;
+
+impl<'de> Deserialize<'de> for PassengerState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_tuple(PASSENGER_STATE_MAX_FIELDS, PassengerStateVisitor)
+    }
+}
+
+struct PassengerStateVisitor;
+
+impl<'de> Visitor<'de> for PassengerStateVisitor {
+    type Value = PassengerState;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("bincode 编码的乘客状态")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let tag: String = next_passenger_field(&mut seq, 0)?;
+        match tag.as_str() {
+            "walkingToStation" => Ok(PassengerState::WalkingToStation {
+                station_id: next_passenger_field(&mut seq, 1)?,
+                remaining_s: next_passenger_field(&mut seq, 2)?,
+                total_s: next_passenger_field(&mut seq, 3)?,
+                from_x_m: next_passenger_field(&mut seq, 4)?,
+                from_y_m: next_passenger_field(&mut seq, 5)?,
+                to_x_m: next_passenger_field(&mut seq, 6)?,
+                to_y_m: next_passenger_field(&mut seq, 7)?,
+            }),
+            "waiting" => Ok(PassengerState::Waiting {
+                station_id: next_passenger_field(&mut seq, 1)?,
+            }),
+            "onTrain" => Ok(PassengerState::OnTrain {
+                train_id: next_passenger_field(&mut seq, 1)?,
+            }),
+            "transferring" => Ok(PassengerState::Transferring {
+                station_id: next_passenger_field(&mut seq, 1)?,
+                remaining_s: next_passenger_field(&mut seq, 2)?,
+                total_s: next_passenger_field(&mut seq, 3)?,
+            }),
+            "walkingToDestination" => Ok(PassengerState::WalkingToDestination {
+                remaining_s: next_passenger_field(&mut seq, 1)?,
+                total_s: next_passenger_field(&mut seq, 2)?,
+                from_x_m: next_passenger_field(&mut seq, 3)?,
+                from_y_m: next_passenger_field(&mut seq, 4)?,
+                to_x_m: next_passenger_field(&mut seq, 5)?,
+                to_y_m: next_passenger_field(&mut seq, 6)?,
+            }),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &[
+                    "walkingToStation",
+                    "waiting",
+                    "onTrain",
+                    "transferring",
+                    "walkingToDestination",
+                ],
+            )),
+        }
+    }
+}
+
+fn next_passenger_field<'de, A, T>(seq: &mut A, index: usize) -> Result<T, A::Error>
+where
+    A: SeqAccess<'de>,
+    T: Deserialize<'de>,
+{
+    seq.next_element()?
+        .ok_or_else(|| de::Error::invalid_length(index, &PassengerStateVisitor))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2212,6 +2294,52 @@ mod tests {
         let adjacency = build_adjacency(&infrastructure);
         assert!(find_node_path(&adjacency, a, c).is_some());
         assert!(find_node_path(&adjacency, c, a).is_none());
+    }
+
+    #[test]
+    fn passenger_state_survives_bincode_and_keeps_json_tag() {
+        let states = [
+            (
+                PassengerState::WalkingToStation {
+                    station_id: 9,
+                    remaining_s: 1.5,
+                    total_s: 3.0,
+                    from_x_m: 10.0,
+                    from_y_m: 20.0,
+                    to_x_m: 30.0,
+                    to_y_m: 40.0,
+                },
+                "walkingToStation",
+            ),
+            (PassengerState::Waiting { station_id: 42 }, "waiting"),
+            (PassengerState::OnTrain { train_id: 7 }, "onTrain"),
+            (
+                PassengerState::Transferring {
+                    station_id: 3,
+                    remaining_s: 1.0,
+                    total_s: 2.0,
+                },
+                "transferring",
+            ),
+            (
+                PassengerState::WalkingToDestination {
+                    remaining_s: 2.5,
+                    total_s: 4.0,
+                    from_x_m: 11.0,
+                    from_y_m: 21.0,
+                    to_x_m: 31.0,
+                    to_y_m: 41.0,
+                },
+                "walkingToDestination",
+            ),
+        ];
+        for (state, tag) in states {
+            let bytes = bincode::serialize(&state).unwrap();
+            let restored: PassengerState = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(format!("{restored:?}"), format!("{state:?}"));
+            let json = serde_json::to_value(&state).unwrap();
+            assert_eq!(json["type"], tag);
+        }
     }
 
     #[test]
