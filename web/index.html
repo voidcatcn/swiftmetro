@@ -115,7 +115,7 @@
           <div class="field-grid">
             <label class="field compact">
               <span>可接入线路数</span>
-              <input id="station-line-capacity" type="number" min="1" max="12" step="1" value="3" />
+              <input id="station-line-capacity" type="number" min="1" max="255" step="1" value="3" />
             </label>
             <label class="field compact">
               <span>站台长度</span>
@@ -147,13 +147,14 @@
               <span>当前节点方向</span>
               <strong id="node-heading-label">自动</strong>
             </label>
-            <input id="node-heading" type="range" min="-180" max="180" step="5" value="0" />
+            <input id="node-heading" type="range" min="-180" max="180" step="0.1" value="0" />
           </div>
           <div class="angle-box" id="track-angle-box" hidden>
             <div class="range-row">
               <span>起点接入角度</span>
               <strong id="track-angle-label">沿原线直行</strong>
             </div>
+            <input id="track-angle-slider" type="range" min="-180" max="180" step="0.1" value="0" aria-label="起点接入角度" />
             <div class="angle-options" id="track-angle-options"></div>
           </div>
           <div class="angle-box" id="track-target-angle-box" hidden>
@@ -166,7 +167,7 @@
           <div class="quote-card" id="track-quote">
             <span>选择起点后预览结构、桥墩与征地费用</span>
           </div>
-          <p class="note">已有线路的节点显示 45° 可视化接入角度，支持 90° T 形换乘；新建空节点可自由定向。</p>
+          <p class="note">已有线路的节点可在地图上拖动起点角度手柄进行无级调节，下方保留快捷角度；新建空节点可自由定向。</p>
         </section>
 
         <section id="operations-panel" hidden>
@@ -202,7 +203,7 @@
               </label>
               <label class="field compact">
                 <span>列车数量</span>
-                <input id="line-train-count" type="number" min="0" max="30" step="1" value="2" />
+                <input id="line-train-count" type="number" min="0" max="4294967295" step="1" value="2" />
               </label>
             </div>
             <button type="button" class="secondary-button wide" id="apply-line-service">购置 / 调整列车</button>

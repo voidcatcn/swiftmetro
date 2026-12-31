@@ -848,8 +848,8 @@ impl InfrastructureState {
         let mut valid_site = false;
         if ![4, 6, 8].contains(&platform_length_cars) {
             invalid_reason = Some("站台长度只支持 4、6、8 节".to_owned());
-        } else if !(1..=12).contains(&line_capacity) {
-            invalid_reason = Some("可接入线路数必须在 1 到 12 之间".to_owned());
+        } else if line_capacity == 0 {
+            invalid_reason = Some("可接入线路数必须至少为 1".to_owned());
         } else if let Some((cell_x, cell_y)) = world.world_to_cell(x_m, y_m) {
             let water = world.water_at(cell_x, cell_y);
             let idx = world.index(cell_x, cell_y);

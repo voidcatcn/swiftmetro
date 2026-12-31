@@ -10,7 +10,7 @@ use crate::city::{Building, BuildingKind, CityState};
 use crate::config::GameConfig;
 use crate::infrastructure::{
     cubic_derivatives, cubic_point, EdgeDirection, InfrastructureState, LinePlatformAssignment,
-    TrackEdge,
+    Station, TrackEdge,
 };
 use crate::rng::Rng;
 use crate::world::{SurfaceKind, WaterKind, World};
@@ -20,11 +20,90 @@ const MAX_WALK_RADIUS_M: f64 = 2_400.0;
 const TRAIN_ACCELERATION_MPS2: f64 = 1.45;
 const STOP_DWELL_BASE_S: f64 = 2.8;
 const STOP_DWELL_PER_PASSENGER_S: f64 = 0.045;
-const MAX_ACTIVE_PASSENGERS: usize = 1_200;
-const MAX_SNAPSHOT_PASSENGERS: usize = 600;
+const MAX_RENDERED_PASSENGERS: usize = 600;
+const MAX_DEMAND_BATCH_PER_STEP: usize = 64;
+const DEMAND_STATION_SHORTLIST: usize = 8;
+const DEMAND_ROUTED_STATIONS: usize = 3;
+const LINE_PALETTE_SIZE: u32 = 128;
 const LINE_COLUMNS: [&str; 8] = [
     "#e2553f", "#e19a32", "#2f8f83", "#3975b7", "#8b63b0", "#d6678b", "#668f4d", "#4d6b72",
 ];
+const LINE_FAMILIES: [(f64, f64, f64); 8] = [
+    (0.022_494_888, 0.737_556_561, 0.566_666_667),
+    (0.099_047_619, 0.744_680_851, 0.539_215_686),
+    (0.479_166_667, 0.505_263_158, 0.372_549_020),
+    (0.587_301_587, 0.525_000_000, 0.470_588_235),
+    (0.753_246_753, 0.327_659_574, 0.539_215_686),
+    (0.945_945_946, 0.575_129_534, 0.621_568_627),
+    (0.270_202_020, 0.300_000_000, 0.431_372_549),
+    (0.531_531_532, 0.193_717_277, 0.374_509_804),
+];
+const LINE_LIGHT_DELTAS: [f64; 15] = [
+    -0.14, -0.10, -0.06, -0.02, 0.02, 0.06, 0.10, 0.14, -0.12, -0.08, -0.04, 0.04, 0.08, 0.12, 0.16,
+];
+const LINE_HUE_SHIFTS: [f64; 15] = [
+    -6.0, 6.0, -4.0, 4.0, -7.0, 7.0, -3.0, 3.0, -5.0, 5.0, 0.0, -2.0, 2.0, -8.0, 8.0,
+];
+const LINE_SAT_SCALES: [f64; 4] = [0.80, 0.92, 1.0, 1.08];
+const LINE_EXTRA_SATURATIONS: [f64; 4] = [0.36, 0.44, 0.32, 0.40];
+const LINE_EXTRA_LIGHTNESSES: [f64; 4] = [0.44, 0.52, 0.38, 0.48];
+
+fn line_palette_colour(index: u32) -> String {
+    if index >= LINE_PALETTE_SIZE {
+        let extra = index - LINE_PALETTE_SIZE;
+        let hue = ((extra as f64 * 137.507_764 + 18.0).rem_euclid(360.0)) / 360.0;
+        let slot = extra as usize % 4;
+        let (r, g, b) = hsl_to_rgb(
+            hue,
+            LINE_EXTRA_SATURATIONS[slot],
+            LINE_EXTRA_LIGHTNESSES[slot],
+        );
+        return format!("#{r:02x}{g:02x}{b:02x}");
+    }
+    let family = index as usize % LINE_COLUMNS.len();
+    if index < LINE_COLUMNS.len() as u32 {
+        return LINE_COLUMNS[family].to_owned();
+    }
+    let variant = 1 + (index as usize - LINE_COLUMNS.len()) / LINE_COLUMNS.len();
+    let slot = (variant - 1).min(LINE_LIGHT_DELTAS.len() - 1);
+    let (hue, saturation, lightness) = LINE_FAMILIES[family];
+    let adjusted_lightness = (lightness + LINE_LIGHT_DELTAS[slot]).clamp(0.26, 0.62);
+    let adjusted_saturation =
+        (saturation * LINE_SAT_SCALES[slot % LINE_SAT_SCALES.len()]).clamp(0.10, 0.52);
+    let adjusted_hue = (hue + LINE_HUE_SHIFTS[slot] / 360.0).rem_euclid(1.0);
+    let (r, g, b) = hsl_to_rgb(adjusted_hue, adjusted_saturation, adjusted_lightness);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> (u8, u8, u8) {
+    if saturation <= f64::EPSILON {
+        let value = (lightness.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return (value, value, value);
+    }
+    let q = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let p = 2.0 * lightness - q;
+    let channel = |mut t: f64| -> f64 {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (
+        (channel(hue + 1.0 / 3.0) * 255.0).round() as u8,
+        (channel(hue) * 255.0).round() as u8,
+        (channel(hue - 1.0 / 3.0) * 255.0).round() as u8,
+    )
+}
 
 #[derive(Debug, Error)]
 pub enum OperationError {
@@ -54,8 +133,6 @@ pub enum OperationError {
     InvalidPlatformTrack { station: String, track: u8 },
     #[error("线路不经过该车站")]
     StationNotOnLine,
-    #[error("列车数量必须在 0 到 30 之间")]
-    InvalidTrainCount,
     #[error("线路还没有完成建设，不能购置列车")]
     NoRollingStock,
 }
@@ -284,6 +361,10 @@ pub struct TripLeg {
     pub ride_time_s: f64,
 }
 
+type StationAccessCache = BTreeMap<u32, Vec<(u32, f64)>>;
+type TripPlanOption = Option<(Vec<TripLeg>, f64)>;
+type TripPlanCache = BTreeMap<(u32, u32), TripPlanOption>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Passenger {
@@ -317,6 +398,16 @@ pub struct OperationsState {
     rng: Rng,
     pub completed_trips: u64,
     pub total_wait_seconds: f64,
+    #[serde(skip)]
+    pending_demand: f64,
+    #[serde(skip)]
+    station_access_cache: StationAccessCache,
+    #[serde(skip)]
+    station_access_signature: u64,
+    #[serde(skip)]
+    trip_plan_cache: TripPlanCache,
+    #[serde(skip)]
+    trip_plan_signature: u64,
 }
 
 impl Default for OperationsState {
@@ -333,6 +424,11 @@ impl Default for OperationsState {
             rng: Rng::new(0x5357_4946_544D_4554),
             completed_trips: 0,
             total_wait_seconds: 0.0,
+            pending_demand: 0.0,
+            station_access_cache: BTreeMap::new(),
+            station_access_signature: 0,
+            trip_plan_cache: BTreeMap::new(),
+            trip_plan_signature: 0,
         }
     }
 }
@@ -371,7 +467,8 @@ impl OperationsState {
     pub fn create_line(&mut self, name: &str, color: &str) -> u32 {
         let id = self.next_line_id.max(1);
         self.next_line_id = id.saturating_add(1);
-        let palette_colour = LINE_COLUMNS[(id as usize - 1) % LINE_COLUMNS.len()];
+        let palette_colour = line_palette_colour(id.saturating_sub(1));
+        let use_palette = color.trim().is_empty();
         self.lines.push(TransitLine {
             id,
             name: if name.trim().is_empty() {
@@ -379,8 +476,8 @@ impl OperationsState {
             } else {
                 name.trim().to_owned()
             },
-            color: if color.trim().is_empty() {
-                palette_colour.to_owned()
+            color: if use_palette {
+                palette_colour
             } else {
                 color.trim().to_owned()
             },
@@ -397,7 +494,37 @@ impl OperationsState {
             valid: false,
             error: Some("线路尚未设置路径点".to_owned()),
         });
+        if use_palette {
+            self.ensure_unique_line_colours();
+        }
         id
+    }
+
+    pub fn ensure_unique_line_colours(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut has_duplicate = false;
+        for line in &self.lines {
+            let normalized = line.color.trim().to_ascii_lowercase();
+            if normalized.is_empty() || !seen.insert(normalized) {
+                has_duplicate = true;
+                break;
+            }
+        }
+        if !has_duplicate {
+            return;
+        }
+        let mut used = BTreeSet::new();
+        let mut palette_index = 0_u32;
+        for line in &mut self.lines {
+            let mut colour = line_palette_colour(palette_index);
+            while used.contains(&colour) {
+                palette_index = palette_index.saturating_add(1);
+                colour = line_palette_colour(palette_index);
+            }
+            line.color = colour.clone();
+            used.insert(colour);
+            palette_index = palette_index.saturating_add(1);
+        }
     }
 
     pub fn line(&self, line_id: u32) -> Option<&TransitLine> {
@@ -683,9 +810,6 @@ impl OperationsState {
         infrastructure: &InfrastructureState,
         config: &GameConfig,
     ) -> Result<ServicePlan, OperationError> {
-        if train_count > 30 {
-            return Err(OperationError::InvalidTrainCount);
-        }
         let line = self
             .line(line_id)
             .ok_or(OperationError::UnknownLine(line_id))?;
@@ -1248,34 +1372,7 @@ fn platform_transfer_time(
     }
 }
 
-fn crowding_penalty(operations: &OperationsState, station_id: u32) -> f64 {
-    let waiting = operations
-        .passengers
-        .iter()
-        .filter(|passenger| match passenger.state {
-            PassengerState::Waiting {
-                station_id: waiting_station,
-            }
-            | PassengerState::Transferring {
-                station_id: waiting_station,
-                ..
-            } => waiting_station == station_id,
-            _ => false,
-        })
-        .count();
-    (waiting as f64 * 1.6).min(150.0)
-}
-
-fn plan_transit_trip(
-    operations: &OperationsState,
-    infrastructure: &InfrastructureState,
-    active_lines: &[ActiveLineInfo],
-    origin_station: u32,
-    destination_station: u32,
-) -> Option<(Vec<TripLeg>, f64)> {
-    if origin_station == destination_station {
-        return Some((Vec::new(), 0.0));
-    }
+fn build_station_lines(active_lines: &[ActiveLineInfo]) -> BTreeMap<u32, Vec<usize>> {
     let mut station_lines: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (line_index, line) in active_lines.iter().enumerate() {
         for station_id in &line.stops {
@@ -1285,7 +1382,100 @@ fn plan_transit_trip(
                 .push(line_index);
         }
     }
-    let origin_lines = station_lines.get(&origin_station)?.clone();
+    station_lines
+}
+
+fn nearest_station_candidates(
+    world: &World,
+    stations: &[Station],
+    point: (f64, f64),
+) -> Vec<(u32, f64)> {
+    let mut nearby: Vec<(u32, f64, f64, f64)> = stations
+        .iter()
+        .filter_map(|station| {
+            let direct = (point.0 - station.x_m).hypot(point.1 - station.y_m);
+            (direct <= MAX_WALK_RADIUS_M).then_some((station.id, station.x_m, station.y_m, direct))
+        })
+        .collect();
+    nearby.sort_by(|a, b| a.3.total_cmp(&b.3));
+    nearby.truncate(DEMAND_STATION_SHORTLIST);
+    let mut candidates: Vec<(u32, f64)> = nearby
+        .into_iter()
+        .filter_map(|(station_id, x_m, y_m, _)| {
+            let (_, time) = walking_metrics(world, point, (x_m, y_m))?;
+            Some((station_id, time))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    candidates.truncate(DEMAND_ROUTED_STATIONS);
+    candidates
+}
+
+fn mix_signature(hash: &mut u64, value: u64) {
+    *hash ^= value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *hash = hash
+        .rotate_left(27)
+        .wrapping_mul(0x3C79_AC49_2BA7_B653)
+        .wrapping_add(0x1C69_B3F7_4AC4_AE35);
+}
+
+fn station_access_signature(infrastructure: &InfrastructureState) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for station in &infrastructure.stations {
+        mix_signature(&mut hash, station.id as u64);
+        mix_signature(&mut hash, station.x_m.to_bits());
+        mix_signature(&mut hash, station.y_m.to_bits());
+    }
+    hash
+}
+
+fn trip_plan_signature(
+    active_lines: &[ActiveLineInfo],
+    infrastructure: &InfrastructureState,
+) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for line in active_lines {
+        mix_signature(&mut hash, line.line_id as u64);
+        mix_signature(&mut hash, u64::from(line.closed_loop));
+        mix_signature(&mut hash, line.route_length_m.to_bits());
+        mix_signature(&mut hash, line.max_speed_mps.to_bits());
+        mix_signature(&mut hash, line.headway_s.to_bits());
+        for stop in &line.stops {
+            mix_signature(&mut hash, *stop as u64);
+        }
+        for distance in &line.stop_distances {
+            mix_signature(&mut hash, distance.to_bits());
+        }
+    }
+    for station in &infrastructure.stations {
+        mix_signature(&mut hash, station.id as u64);
+        for assignment in &station.assigned_lines {
+            mix_signature(&mut hash, assignment.line_id as u64);
+            mix_signature(&mut hash, assignment.track as u64);
+        }
+        for group in &station.platform_groups {
+            mix_signature(&mut hash, group.id as u64);
+            mix_signature(&mut hash, group.level as u64);
+            mix_signature(&mut hash, u64::from(group.kind == "island"));
+            for track in &group.tracks {
+                mix_signature(&mut hash, *track as u64);
+            }
+        }
+    }
+    hash
+}
+
+fn plan_transit_trip(
+    infrastructure: &InfrastructureState,
+    active_lines: &[ActiveLineInfo],
+    station_lines: &BTreeMap<u32, Vec<usize>>,
+    origin_station: u32,
+    destination_station: u32,
+) -> TripPlanOption {
+    if origin_station == destination_station {
+        return Some((Vec::new(), 0.0));
+    }
+    let origin_lines = station_lines.get(&origin_station)?;
     if !station_lines.contains_key(&destination_station) || origin_lines.is_empty() {
         return None;
     }
@@ -1294,10 +1484,9 @@ fn plan_transit_trip(
     let mut previous: PredecessorMap = BTreeMap::new();
     let mut queue: BinaryHeap<Reverse<(u64, u32, u32)>> = BinaryHeap::new();
 
-    let origin_crowding = crowding_penalty(operations, origin_station);
-    for &line_index in &origin_lines {
+    for &line_index in origin_lines {
         let line = &active_lines[line_index];
-        let cost = ((line.headway_s * 0.5 + origin_crowding) * 1000.0).round() as u64;
+        let cost = ((line.headway_s * 0.5) * 1000.0).round() as u64;
         let state = (origin_station, line.line_id);
         if cost < distances.get(&state).copied().unwrap_or(u64::MAX) {
             distances.insert(state, cost);
@@ -1333,38 +1522,33 @@ fn plan_transit_trip(
             continue;
         };
 
-        // Ride along the same line to later/any reachable stops.
+        // Ride along the same line to all other stops without allocating a temporary index list.
         let ride_count = line.stops.len();
-        let steps: Vec<usize> = if line.closed_loop {
-            (1..ride_count).collect()
-        } else {
-            (0..ride_count)
-                .filter(|&candidate| candidate != stop_position)
-                .collect()
-        };
-        for relative in steps {
-            let next_stop = if line.closed_loop {
-                (stop_position + relative) % ride_count
+        for step in 0..ride_count.saturating_sub(1) {
+            let (next_stop, intermediate_stops) = if line.closed_loop {
+                let relative = step + 1;
+                (
+                    (stop_position + relative) % ride_count,
+                    relative.saturating_sub(1),
+                )
             } else {
-                relative
+                let next_stop = if step < stop_position { step } else { step + 1 };
+                (
+                    next_stop,
+                    next_stop.abs_diff(stop_position).saturating_sub(1),
+                )
             };
             let next_station = line.stops[next_stop];
-            let (distance, intermediate_stops) = if line.closed_loop {
+            let distance = if line.closed_loop {
                 let from_distance = line.stop_distances[stop_position];
                 let to_distance = line.stop_distances[next_stop];
-                let distance = if next_stop > stop_position {
+                if next_stop > stop_position {
                     to_distance - from_distance
                 } else {
                     line.route_length_m - (from_distance - to_distance)
-                };
-                (distance, relative.saturating_sub(1))
+                }
             } else {
-                let distance =
-                    (line.stop_distances[next_stop] - line.stop_distances[stop_position]).abs();
-                (
-                    distance,
-                    next_stop.abs_diff(stop_position).saturating_sub(1),
-                )
+                (line.stop_distances[next_stop] - line.stop_distances[stop_position]).abs()
             };
             let ride_time = distance / line.max_speed_mps + intermediate_stops as f64 * 5.0;
             let next_cost = cost.saturating_add((ride_time * 1000.0).round() as u64);
@@ -1388,7 +1572,6 @@ fn plan_transit_trip(
         }
 
         // Transfer to another active line at this station.
-        let transfer_crowding = crowding_penalty(operations, station_id);
         if let Some(lines_here) = station_lines.get(&station_id) {
             for &next_line_index in lines_here {
                 let next_line = &active_lines[next_line_index];
@@ -1397,8 +1580,7 @@ fn plan_transit_trip(
                 }
                 let transfer_time =
                     platform_transfer_time(infrastructure, station_id, line_id, next_line.line_id)
-                        + next_line.headway_s * 0.5
-                        + transfer_crowding;
+                        + next_line.headway_s * 0.5;
                 let next_cost = cost.saturating_add((transfer_time * 1000.0).round() as u64);
                 let next_state = (station_id, next_line.line_id);
                 if next_cost < distances.get(&next_state).copied().unwrap_or(u64::MAX) {
@@ -1559,195 +1741,215 @@ fn generate_demand(
     elapsed_ms: u64,
 ) -> u32 {
     let current_hour = elapsed_ms / 1_000;
-    if current_hour <= operations.last_demand_hour
-        || operations.passengers.len() >= MAX_ACTIVE_PASSENGERS
-    {
-        return 0;
-    }
     let active_lines = active_line_infos(operations, infrastructure, config);
     if active_lines.is_empty() {
         operations.last_demand_hour = current_hour;
+        operations.pending_demand = 0.0;
         return 0;
     }
-    let hours_to_process = (current_hour - operations.last_demand_hour).min(4);
-    operations.last_demand_hour = current_hour;
     let population = city.summary().population;
     if population == 0 {
+        operations.last_demand_hour = current_hour;
+        operations.pending_demand = 0.0;
         return 0;
     }
-    let trips_per_hour = ((population as f64 / 90.0).round() as usize).clamp(2, 24);
+    if current_hour > operations.last_demand_hour {
+        let elapsed_hours = current_hour - operations.last_demand_hour;
+        operations.last_demand_hour = current_hour;
+        let trips_per_hour = ((population as f64 / 90.0).round() as usize).max(2);
+        operations.pending_demand += trips_per_hour as f64 * elapsed_hours as f64;
+    }
+    let task_count = operations
+        .pending_demand
+        .floor()
+        .min(MAX_DEMAND_BATCH_PER_STEP as f64) as usize;
+    if task_count == 0 {
+        return 0;
+    }
+    operations.pending_demand -= task_count as f64;
+
+    let access_signature = station_access_signature(infrastructure);
+    if operations.station_access_signature != access_signature {
+        operations.station_access_cache.clear();
+        operations.station_access_signature = access_signature;
+    }
+    let plan_signature = trip_plan_signature(&active_lines, infrastructure);
+    if operations.trip_plan_signature != plan_signature {
+        operations.trip_plan_cache.clear();
+        operations.trip_plan_signature = plan_signature;
+    }
+    let station_lines = build_station_lines(&active_lines);
     let mut rng = operations.rng.clone();
     let mut generated = 0_u32;
 
-    'hour: for _ in 0..hours_to_process {
-        for _ in 0..trips_per_hour {
-            if operations.passengers.len() >= MAX_ACTIVE_PASSENGERS {
-                break 'hour;
-            }
-            let Some(origin_index) =
-                pick_weighted_building(&city.buildings, &mut rng, |_building| true)
-            else {
-                continue;
-            };
-            let origin = &city.buildings[origin_index];
-            let preferred_kind = match origin.kind {
-                BuildingKind::Residential => {
-                    let roll = rng.next_f32();
-                    if roll < 0.52 {
-                        BuildingKind::Workplace
-                    } else if roll < 0.86 {
-                        BuildingKind::Mall
-                    } else {
-                        BuildingKind::Hospital
-                    }
-                }
-                BuildingKind::Workplace | BuildingKind::Mall | BuildingKind::Hospital => {
-                    BuildingKind::Residential
-                }
-            };
-            let destination_index = pick_weighted_building(&city.buildings, &mut rng, |building| {
-                building.id != origin.id && building.kind == preferred_kind
-            })
-            .or_else(|| {
-                pick_weighted_building(&city.buildings, &mut rng, |building| {
-                    building.id != origin.id
-                })
-            });
-            let Some(destination_index) = destination_index else {
-                continue;
-            };
-            let destination = &city.buildings[destination_index];
-            let mut origins: Vec<(u32, f64)> = infrastructure
-                .stations
-                .iter()
-                .filter_map(|station| {
-                    let (_, time) = walking_metrics(
-                        world,
-                        (origin.x_m, origin.y_m),
-                        (station.x_m, station.y_m),
-                    )?;
-                    Some((station.id, time))
-                })
-                .collect();
-            let mut destinations: Vec<(u32, f64)> = infrastructure
-                .stations
-                .iter()
-                .filter_map(|station| {
-                    let (_, time) = walking_metrics(
-                        world,
-                        (destination.x_m, destination.y_m),
-                        (station.x_m, station.y_m),
-                    )?;
-                    Some((station.id, time))
-                })
-                .collect();
-            origins.sort_by(|a, b| a.1.total_cmp(&b.1));
-            destinations.sort_by(|a, b| a.1.total_cmp(&b.1));
-            origins.truncate(5);
-            destinations.truncate(5);
+    struct PlannedOption {
+        origin_station_id: u32,
+        destination_station_id: u32,
+        origin_walk_s: f64,
+        destination_walk_s: f64,
+        plan: Vec<TripLeg>,
+        total_time_s: f64,
+    }
 
-            struct PlannedOption {
-                origin_station_id: u32,
-                destination_station_id: u32,
-                origin_walk_s: f64,
-                destination_walk_s: f64,
-                plan: Vec<TripLeg>,
-                total_time_s: f64,
-            }
-            let mut options = Vec::new();
-            for &(origin_station_id, origin_walk_s) in &origins {
-                for &(destination_station_id, destination_walk_s) in &destinations {
-                    if origin_station_id == destination_station_id {
-                        continue;
-                    }
-                    let Some((plan, transit_time_s)) = plan_transit_trip(
-                        operations,
-                        infrastructure,
-                        &active_lines,
-                        origin_station_id,
-                        destination_station_id,
-                    ) else {
-                        continue;
-                    };
-                    if plan.is_empty() {
-                        continue;
-                    }
-                    options.push(PlannedOption {
-                        origin_station_id,
-                        destination_station_id,
-                        origin_walk_s,
-                        destination_walk_s,
-                        plan,
-                        total_time_s: origin_walk_s + destination_walk_s + transit_time_s,
-                    });
+    for _ in 0..task_count {
+        let Some(origin_index) =
+            pick_weighted_building(&city.buildings, &mut rng, |_building| true)
+        else {
+            continue;
+        };
+        let origin = &city.buildings[origin_index];
+        let preferred_kind = match origin.kind {
+            BuildingKind::Residential => {
+                let roll = rng.next_f32();
+                if roll < 0.52 {
+                    BuildingKind::Workplace
+                } else if roll < 0.86 {
+                    BuildingKind::Mall
+                } else {
+                    BuildingKind::Hospital
                 }
             }
-            if options.is_empty() {
-                continue;
+            BuildingKind::Workplace | BuildingKind::Mall | BuildingKind::Hospital => {
+                BuildingKind::Residential
             }
-            let best_time = options
-                .iter()
-                .map(|option| option.total_time_s)
-                .fold(f64::INFINITY, f64::min);
-            let weights: Vec<f64> = options
-                .iter()
-                .map(|option| {
-                    let delta = option.total_time_s - best_time;
-                    1.0 / (1.0 + delta / 85.0).powi(2)
-                })
-                .collect();
-            let total_weight: f64 = weights.iter().sum();
-            let mut roll = rng.next_f32() as f64 * total_weight;
-            let mut chosen_index = 0;
-            for (index, weight) in weights.iter().enumerate() {
-                roll -= *weight;
-                if roll <= 0.0 {
-                    chosen_index = index;
-                    break;
-                }
-            }
-            let option = &options[chosen_index];
-            let Some(origin_station) = infrastructure.station(option.origin_station_id) else {
-                continue;
-            };
-            let first_leg = &option.plan[0];
-            let id = operations.next_passenger_id.max(1);
-            operations.next_passenger_id = id.saturating_add(1);
-            let initial_state = if option.origin_walk_s <= 0.05 {
-                PassengerState::Waiting {
-                    station_id: option.origin_station_id,
-                }
-            } else {
-                PassengerState::WalkingToStation {
-                    station_id: option.origin_station_id,
-                    remaining_s: option.origin_walk_s,
-                    total_s: option.origin_walk_s.max(0.1),
-                    from_x_m: origin.x_m,
-                    from_y_m: origin.y_m,
-                    to_x_m: origin_station.x_m,
-                    to_y_m: origin_station.y_m,
-                }
-            };
-            operations.passengers.push(Passenger {
-                id,
-                origin_building_id: origin.id,
-                destination_building_id: destination.id,
-                origin_x_m: origin.x_m,
-                origin_y_m: origin.y_m,
-                destination_x_m: destination.x_m,
-                destination_y_m: destination.y_m,
-                x_m: origin.x_m,
-                y_m: origin.y_m,
-                plan: option.plan.clone(),
-                leg_index: 0,
-                final_station_id: option.destination_station_id,
-                destination_walk_s: option.destination_walk_s,
-                state: initial_state,
-                waiting_s: 0.0,
-            });
-            let _ = first_leg;
-            generated += 1;
+        };
+        let destination_index = pick_weighted_building(&city.buildings, &mut rng, |building| {
+            building.id != origin.id && building.kind == preferred_kind
+        })
+        .or_else(|| {
+            pick_weighted_building(&city.buildings, &mut rng, |building| {
+                building.id != origin.id
+            })
+        });
+        let Some(destination_index) = destination_index else {
+            continue;
+        };
+        let destination = &city.buildings[destination_index];
+        let origins = operations
+            .station_access_cache
+            .entry(origin.id)
+            .or_insert_with(|| {
+                nearest_station_candidates(
+                    world,
+                    &infrastructure.stations,
+                    (origin.x_m, origin.y_m),
+                )
+            })
+            .clone();
+        let destinations = operations
+            .station_access_cache
+            .entry(destination.id)
+            .or_insert_with(|| {
+                nearest_station_candidates(
+                    world,
+                    &infrastructure.stations,
+                    (destination.x_m, destination.y_m),
+                )
+            })
+            .clone();
+        if origins.is_empty() || destinations.is_empty() {
+            continue;
         }
+
+        let mut options = Vec::new();
+        for &(origin_station_id, origin_walk_s) in &origins {
+            for &(destination_station_id, destination_walk_s) in &destinations {
+                if origin_station_id == destination_station_id {
+                    continue;
+                }
+                let plan_data = operations
+                    .trip_plan_cache
+                    .entry((origin_station_id, destination_station_id))
+                    .or_insert_with(|| {
+                        plan_transit_trip(
+                            infrastructure,
+                            &active_lines,
+                            &station_lines,
+                            origin_station_id,
+                            destination_station_id,
+                        )
+                    });
+                let Some((plan, transit_time_s)) = plan_data else {
+                    continue;
+                };
+                if plan.is_empty() {
+                    continue;
+                }
+                options.push(PlannedOption {
+                    origin_station_id,
+                    destination_station_id,
+                    origin_walk_s,
+                    destination_walk_s,
+                    plan: plan.clone(),
+                    total_time_s: origin_walk_s + destination_walk_s + *transit_time_s,
+                });
+            }
+        }
+        if options.is_empty() {
+            continue;
+        }
+        let best_time = options
+            .iter()
+            .map(|option| option.total_time_s)
+            .fold(f64::INFINITY, f64::min);
+        let weights: Vec<f64> = options
+            .iter()
+            .map(|option| {
+                let delta = option.total_time_s - best_time;
+                1.0 / (1.0 + delta / 85.0).powi(2)
+            })
+            .collect();
+        let total_weight: f64 = weights.iter().sum();
+        let mut roll = rng.next_f32() as f64 * total_weight;
+        let mut chosen_index = 0;
+        for (index, weight) in weights.iter().enumerate() {
+            roll -= *weight;
+            if roll <= 0.0 {
+                chosen_index = index;
+                break;
+            }
+        }
+        let option = &options[chosen_index];
+        let Some(origin_station) = infrastructure.station(option.origin_station_id) else {
+            continue;
+        };
+        let first_leg = &option.plan[0];
+        let id = operations.next_passenger_id.max(1);
+        operations.next_passenger_id = id.saturating_add(1);
+        let initial_state = if option.origin_walk_s <= 0.05 {
+            PassengerState::Waiting {
+                station_id: option.origin_station_id,
+            }
+        } else {
+            PassengerState::WalkingToStation {
+                station_id: option.origin_station_id,
+                remaining_s: option.origin_walk_s,
+                total_s: option.origin_walk_s.max(0.1),
+                from_x_m: origin.x_m,
+                from_y_m: origin.y_m,
+                to_x_m: origin_station.x_m,
+                to_y_m: origin_station.y_m,
+            }
+        };
+        operations.passengers.push(Passenger {
+            id,
+            origin_building_id: origin.id,
+            destination_building_id: destination.id,
+            origin_x_m: origin.x_m,
+            origin_y_m: origin.y_m,
+            destination_x_m: destination.x_m,
+            destination_y_m: destination.y_m,
+            x_m: origin.x_m,
+            y_m: origin.y_m,
+            plan: option.plan.clone(),
+            leg_index: 0,
+            final_station_id: option.destination_station_id,
+            destination_walk_s: option.destination_walk_s,
+            state: initial_state,
+            waiting_s: 0.0,
+        });
+        let _ = first_leg;
+        generated += 1;
     }
     operations.rng = rng;
     generated
@@ -1898,6 +2100,11 @@ fn advance_trains(
     let OperationsState {
         trains, passengers, ..
     } = operations_ref;
+    let passenger_index: BTreeMap<u32, usize> = passengers
+        .iter()
+        .enumerate()
+        .map(|(index, passenger)| (passenger.id, index))
+        .collect();
 
     for train_slot in trains.iter_mut() {
         let Some(line) = runtime.get(&train_slot.line_id) else {
@@ -1913,6 +2120,7 @@ fn advance_trains(
                         line,
                         infrastructure,
                         passengers,
+                        &passenger_index,
                     );
                     train.pending_stop_processing = false;
                 }
@@ -1984,12 +2192,9 @@ fn advance_trains(
             }
         }
         for passenger_id in &train.passenger_ids {
-            if let Some(passenger) = passengers
-                .iter_mut()
-                .find(|passenger| passenger.id == *passenger_id)
-            {
-                passenger.x_m = train.x_m;
-                passenger.y_m = train.y_m;
+            if let Some(&index) = passenger_index.get(passenger_id) {
+                passengers[index].x_m = train.x_m;
+                passengers[index].y_m = train.y_m;
             }
         }
         *train_slot = train;
@@ -2105,6 +2310,7 @@ fn process_train_stop(
     _line: &LineRuntime,
     infrastructure: &InfrastructureState,
     passengers: &mut [Passenger],
+    passenger_index: &BTreeMap<u32, usize>,
 ) -> f64 {
     let station = infrastructure.station(station_id);
     let station_x = station.map(|station| station.x_m).unwrap_or(train.x_m);
@@ -2113,12 +2319,10 @@ fn process_train_stop(
     let mut alighted = 0_u32;
     let current_line = train.line_id;
     for passenger_id in train.passenger_ids.drain(..) {
-        let Some(passenger) = passengers
-            .iter_mut()
-            .find(|passenger| passenger.id == passenger_id)
-        else {
+        let Some(&index) = passenger_index.get(&passenger_id) else {
             continue;
         };
+        let passenger = &mut passengers[index];
         let Some(leg) = passenger.plan.get(passenger.leg_index) else {
             continue;
         };
@@ -2218,11 +2422,13 @@ pub fn step_operations(
 }
 
 pub fn passengers_for_snapshot(operations: &OperationsState) -> Vec<Passenger> {
-    operations
-        .passengers
-        .iter()
-        .take(MAX_SNAPSHOT_PASSENGERS)
-        .cloned()
+    let total = operations.passengers.len();
+    if total <= MAX_RENDERED_PASSENGERS {
+        return operations.passengers.clone();
+    }
+    // 仅限制前端绘制样本，不限制模拟中的真实乘客数量；均匀抽样避免只看到早期乘客。
+    (0..MAX_RENDERED_PASSENGERS)
+        .map(|index| operations.passengers[index * total / MAX_RENDERED_PASSENGERS].clone())
         .collect()
 }
 
@@ -2340,6 +2546,29 @@ mod tests {
             let json = serde_json::to_value(&state).unwrap();
             assert_eq!(json["type"], tag);
         }
+    }
+
+    #[test]
+    fn first_128_line_colours_are_unique_and_repairs_duplicates() {
+        let mut operations = OperationsState::default();
+        for _ in 0..128 {
+            operations.create_line("", "");
+        }
+        let unique: std::collections::BTreeSet<_> = operations
+            .lines
+            .iter()
+            .map(|line| line.color.clone())
+            .collect();
+        assert_eq!(unique.len(), 128);
+
+        operations.lines[1].color = operations.lines[0].color.clone();
+        operations.ensure_unique_line_colours();
+        let repaired: std::collections::BTreeSet<_> = operations
+            .lines
+            .iter()
+            .map(|line| line.color.clone())
+            .collect();
+        assert_eq!(repaired.len(), 128);
     }
 
     #[test]

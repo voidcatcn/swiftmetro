@@ -2106,7 +2106,40 @@ mod tests {
             "列车应实际运送并发完成乘客出行"
         );
         assert!(state.stats.completed_trips > 0);
-        assert!(state.operations.passengers.len() <= 1_200);
+
+        state.set_line_service(line_id, "8A", 64).unwrap();
+        assert_eq!(state.operations.trains.len(), 64);
+
+        state.operations.passengers.clear();
+        let home_count = state
+            .city
+            .buildings
+            .iter()
+            .filter(|building| building.kind == crate::city::BuildingKind::Residential)
+            .count()
+            .max(1) as u32;
+        let target_population = 120_000_u32;
+        let base_residents = target_population / home_count;
+        let remainder = target_population % home_count;
+        for (index, building) in state
+            .city
+            .buildings
+            .iter_mut()
+            .filter(|building| building.kind == crate::city::BuildingKind::Residential)
+            .enumerate()
+        {
+            building.residents = base_residents + if index == 0 { remainder } else { 0 };
+        }
+        state.operations.last_demand_hour = state.elapsed_ms / 1_000;
+        state.advance_ms(8_000);
+        assert!(
+            state.operations.passengers.len() > 1_200,
+            "取消乘客上限后应能同时存在超过 1200 名乘客，实际 {}",
+            state.operations.passengers.len()
+        );
+        let snapshot = state.snapshot();
+        assert!(snapshot.stats.active_passengers > 1_200);
+        assert_eq!(snapshot.passengers.len(), 600);
 
         state.remove_station(first.station_id).unwrap();
         assert!(state.infrastructure.station(first.station_id).is_none());

@@ -380,6 +380,7 @@ const nodeHeadingInput = byId<HTMLInputElement>("node-heading");
 const nodeHeadingLabel = byId<HTMLElement>("node-heading-label");
 const trackAngleBox = byId<HTMLDivElement>("track-angle-box");
 const trackAngleLabel = byId<HTMLElement>("track-angle-label");
+const trackAngleSlider = byId<HTMLInputElement>("track-angle-slider");
 const trackAngleOptionsContainer = byId<HTMLDivElement>("track-angle-options");
 const trackTargetAngleBox = byId<HTMLDivElement>("track-target-angle-box");
 const trackTargetAngleLabel = byId<HTMLElement>("track-target-angle-label");
@@ -442,6 +443,7 @@ let trackMode: StructureMode = "auto";
 let trackStartNodeId: number | null = null;
 let trackAngleOptions: TrackAngleOption[] = [];
 let selectedTrackHeadingDegrees: number | null = null;
+let trackAngleDrag: { pointerId: number; nodeId: number } | null = null;
 let trackTargetAngleOptions: TrackAngleOption[] = [];
 let trackTargetNodeId: number | null = null;
 let selectedTargetHeadingDegrees: number | null = null;
@@ -461,7 +463,8 @@ let lastTrackQuoteAt = 0;
 let lastProbeAt = 0;
 let lastSnapshotAt = 0;
 let lastFrameAt = performance.now();
-let lastRevision = -1;
+let lastStaticOverlaySignature = "";
+let lastSavedRevision = -1;
 let toastTimer = 0;
 let currentSaveId: string | null = null;
 let currentSaveName = "我的城市";
@@ -475,7 +478,11 @@ let app: Application;
 let worldLayer: Container;
 let terrainLayer: Container;
 let overlayLayer: Container;
-let overlayGraphics: Graphics;
+let staticOverlayGraphics: Graphics;
+let dynamicOverlayGraphics: Graphics;
+let staticOverlayLabels: Container;
+let dynamicOverlayLabels: Container;
+let waitingCountLayer: Container;
 let mapSprite: Sprite | null = null;
 let panState: { pointerId: number; startX: number; startY: number; originX: number; originY: number } | null = null;
 
@@ -531,7 +538,16 @@ function formatSurveyCost(value: number): string {
   return `¥${Math.round(value / 1000)}K`;
 }
 
-let overlayLabels: Container;
+let renderRequested = true;
+const waitingCountLabels = new Map<number, Text>();
+const AUTOSAVE_INTERVAL_MS = 30_000;
+const SNAPSHOT_INTERVAL_ACTIVE_MS = 50;
+const SNAPSHOT_INTERVAL_IDLE_MS = 120;
+const TRACK_ANGLE_HANDLE_RADIUS = 540;
+
+function requestRender(): void {
+  renderRequested = true;
+}
 
 function updateHud(): void {
   if (!snapshot) {
@@ -561,12 +577,11 @@ function refreshSnapshot(force = false): void {
     showToast(`场景目标完成：${snapshot.goal.label}`);
   }
   updateHud();
-  if (force || snapshot.revision !== lastRevision) {
-    lastRevision = snapshot.revision;
-    renderInfoPanels();
-    redrawOverlay();
-  } else if (snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0) {
-    redrawOverlay();
+  if (force || simulationSpeed > 0) {
+    const staticChanged = redrawOverlay(force);
+    if (force || staticChanged) {
+      renderInfoPanels();
+    }
   }
 }
 
@@ -890,12 +905,128 @@ function colorNumber(hex: string): number {
   return Number.isFinite(parsed) ? parsed : 0xe2553f;
 }
 
-function redrawOverlay(): void {
-  if (!overlayGraphics || !snapshot) {
-    return;
+function mixOverlayNumber(hash: number, value: number): number {
+  hash ^= Math.round(value) | 0;
+  return Math.imul(hash, 16777619);
+}
+
+function mixOverlayString(hash: number, value: string): number {
+  let next = hash;
+  for (let index = 0; index < value.length; index += 1) {
+    next = mixOverlayNumber(next, value.charCodeAt(index));
   }
-  overlayGraphics.clear();
-  overlayLabels.removeChildren().forEach((child) => child.destroy());
+  return mixOverlayNumber(next, value.length);
+}
+
+function staticOverlaySignatureFor(current: GameSnapshot): string {
+  let hash = 2166136261;
+  hash = mixOverlayString(hash, current.mapKey);
+  hash = mixOverlayNumber(hash, current.seed);
+  hash = mixOverlayNumber(hash, current.widthMeters * 100);
+  hash = mixOverlayNumber(hash, current.gridSize);
+  hash = mixOverlayNumber(hash, activeTool === "track" ? 1 : 0);
+  if (current.settlement) {
+    hash = mixOverlayNumber(hash, current.settlement.siteId);
+    hash = mixOverlayNumber(hash, current.settlement.xM * 100);
+    hash = mixOverlayNumber(hash, current.settlement.yM * 100);
+    hash = mixOverlayString(hash, current.settlement.label);
+  } else {
+    hash = mixOverlayNumber(hash, -1);
+    for (const candidate of current.candidates) {
+      hash = mixOverlayNumber(hash, candidate.id);
+      hash = mixOverlayNumber(hash, candidate.xM * 100);
+      hash = mixOverlayNumber(hash, candidate.yM * 100);
+      hash = mixOverlayString(hash, candidate.label);
+    }
+  }
+  for (const building of current.buildings) {
+    hash = mixOverlayNumber(hash, building.id);
+    hash = mixOverlayString(hash, building.kind);
+    hash = mixOverlayNumber(hash, building.level);
+    hash = mixOverlayNumber(hash, building.xM * 100);
+    hash = mixOverlayNumber(hash, building.yM * 100);
+    hash = mixOverlayNumber(hash, building.residents);
+    hash = mixOverlayNumber(hash, building.jobs);
+  }
+  for (const node of current.trackNodes) {
+    hash = mixOverlayNumber(hash, node.id);
+    hash = mixOverlayNumber(hash, node.xM * 100);
+    hash = mixOverlayNumber(hash, node.yM * 100);
+    hash = mixOverlayNumber(hash, node.stationId ?? -1);
+  }
+  for (const edge of current.trackEdges) {
+    hash = mixOverlayNumber(hash, edge.id);
+    hash = mixOverlayString(hash, edge.resolvedMode);
+    hash = mixOverlayNumber(hash, edge.fromNodeId);
+    hash = mixOverlayNumber(hash, edge.toNodeId);
+    hash = mixOverlayNumber(hash, edge.control1.x * 100);
+    hash = mixOverlayNumber(hash, edge.control1.y * 100);
+    hash = mixOverlayNumber(hash, edge.control2.x * 100);
+    hash = mixOverlayNumber(hash, edge.control2.y * 100);
+    for (const pier of edge.piers) {
+      hash = mixOverlayNumber(hash, pier.x * 100);
+      hash = mixOverlayNumber(hash, pier.y * 100);
+    }
+  }
+  for (const station of current.stations) {
+    hash = mixOverlayNumber(hash, station.id);
+    hash = mixOverlayNumber(hash, station.nodeId);
+    hash = mixOverlayString(hash, station.name);
+    hash = mixOverlayString(hash, station.form);
+    hash = mixOverlayNumber(hash, station.platformLengthCars);
+    hash = mixOverlayNumber(hash, station.lineCapacity);
+    hash = mixOverlayNumber(hash, station.totalTracks);
+    hash = mixOverlayNumber(hash, station.terminal ? 1 : 0);
+    for (const group of station.platformGroups) {
+      hash = mixOverlayNumber(hash, group.id);
+      hash = mixOverlayString(hash, group.kind);
+      hash = mixOverlayNumber(hash, group.level);
+      for (const track of group.tracks) {
+        hash = mixOverlayNumber(hash, track);
+      }
+    }
+    for (const assignment of station.assignedLines) {
+      hash = mixOverlayNumber(hash, assignment.lineId);
+      hash = mixOverlayNumber(hash, assignment.track);
+    }
+  }
+  for (const line of current.lines) {
+    hash = mixOverlayNumber(hash, line.id);
+    hash = mixOverlayString(hash, line.name);
+    hash = mixOverlayString(hash, line.color);
+    hash = mixOverlayNumber(hash, line.valid ? 1 : 0);
+    hash = mixOverlayNumber(hash, line.closedLoop ? 1 : 0);
+    hash = mixOverlayNumber(hash, line.trainCount);
+    hash = mixOverlayNumber(hash, line.headwayS * 100);
+    hash = mixOverlayString(hash, line.error ?? "");
+    for (const waypoint of line.waypoints) {
+      hash = mixOverlayNumber(hash, waypoint.nodeId);
+      hash = mixOverlayNumber(hash, waypoint.stationId ?? -1);
+    }
+    for (const id of line.routeNodes) {
+      hash = mixOverlayNumber(hash, id);
+    }
+    for (const id of line.routeEdges) {
+      hash = mixOverlayNumber(hash, id);
+    }
+    for (const id of line.stopStationIds) {
+      hash = mixOverlayNumber(hash, id);
+    }
+  }
+  return `${current.buildings.length}:${current.trackNodes.length}:${current.trackEdges.length}:${current.stations.length}:${current.lines.length}:${hash >>> 0}`;
+}
+
+function redrawStaticOverlay(force = false): boolean {
+  if (!staticOverlayGraphics || !staticOverlayLabels || !snapshot) {
+    return false;
+  }
+  const signature = staticOverlaySignatureFor(snapshot);
+  if (!force && signature === lastStaticOverlaySignature) {
+    return false;
+  }
+  lastStaticOverlaySignature = signature;
+  staticOverlayGraphics.clear();
+  staticOverlayLabels.removeChildren().forEach((child) => child.destroy());
 
   if (snapshot.settlement) {
     const buildingColours: Record<Building["kind"], number> = {
@@ -906,38 +1037,40 @@ function redrawOverlay(): void {
     };
     for (const building of snapshot.buildings) {
       const half = 58 + building.level * 22;
-      overlayGraphics
+      staticOverlayGraphics
         .rect(building.xM - half, building.yM - half, half * 2, half * 2)
         .fill({ color: buildingColours[building.kind], alpha: 0.95 })
         .stroke({ color: 0xffffff, width: 18, alpha: 0.72 });
       if (building.kind === "hospital") {
-        overlayGraphics
+        staticOverlayGraphics
           .rect(building.xM - 22, building.yM - 68, 44, 136)
           .fill({ color: 0xffffff, alpha: 0.92 });
-        overlayGraphics
+        staticOverlayGraphics
           .rect(building.xM - 68, building.yM - 22, 136, 44)
           .fill({ color: 0xffffff, alpha: 0.92 });
       }
     }
   }
 
+  const edgeById = new Map<number, TrackEdge>();
   for (const edge of snapshot.trackEdges) {
+    edgeById.set(edge.id, edge);
     const points = edgeCurve(edge);
     if (!points) {
       continue;
     }
     if (edge.resolvedMode === "tunnel") {
-      strokePolyline(overlayGraphics, points, 0x625987, 62, 0.96, true);
-      strokePolyline(overlayGraphics, points, 0xe9e4f4, 16, 0.48, true);
+      strokePolyline(staticOverlayGraphics, points, 0x625987, 62, 0.96, true);
+      strokePolyline(staticOverlayGraphics, points, 0xe9e4f4, 16, 0.48, true);
     } else if (edge.resolvedMode === "elevated") {
-      strokePolyline(overlayGraphics, points, 0x8f5b28, 74, 0.95);
-      strokePolyline(overlayGraphics, points, 0xdda14b, 48, 1);
+      strokePolyline(staticOverlayGraphics, points, 0x8f5b28, 74, 0.95);
+      strokePolyline(staticOverlayGraphics, points, 0xdda14b, 48, 1);
     } else {
-      strokePolyline(overlayGraphics, points, 0x101a20, 70, 0.92);
-      strokePolyline(overlayGraphics, points, 0x344852, 42, 1);
+      strokePolyline(staticOverlayGraphics, points, 0x101a20, 70, 0.92);
+      strokePolyline(staticOverlayGraphics, points, 0x344852, 42, 1);
     }
     for (const pier of edge.piers) {
-      overlayGraphics
+      staticOverlayGraphics
         .circle(pier.x, pier.y, 72)
         .fill({ color: 0xf6efe0, alpha: 0.98 })
         .stroke({ color: 0xa3682f, width: 24, alpha: 0.95 });
@@ -950,7 +1083,7 @@ function redrawOverlay(): void {
     }
     const lineColour = colorNumber(line.color);
     for (const edgeId of line.routeEdges) {
-      const edge = snapshot.trackEdges.find((candidate) => candidate.id === edgeId);
+      const edge = edgeById.get(edgeId);
       if (!edge) {
         continue;
       }
@@ -958,20 +1091,15 @@ function redrawOverlay(): void {
       if (!points) {
         continue;
       }
-      strokePolyline(overlayGraphics, points, 0xffffff, 42, 0.72);
-      strokePolyline(overlayGraphics, points, lineColour, 27, 0.96);
+      strokePolyline(staticOverlayGraphics, points, 0xffffff, 42, 0.72);
+      strokePolyline(staticOverlayGraphics, points, lineColour, 27, 0.96);
     }
   }
 
-  if (activeTool === "inspect" && selectedEdgeId !== null) {
-    const selected = snapshot.trackEdges.find((edge) => edge.id === selectedEdgeId);
-    const points = selected ? edgeCurve(selected) : null;
-    if (points) {
-      strokePolyline(overlayGraphics, points, 0xf8f4e9, 124, 0.72);
-      strokePolyline(overlayGraphics, points, 0xe2553f, 54, 0.96);
-    }
+  const stationById = new Map<number, Station>();
+  for (const station of snapshot.stations) {
+    stationById.set(station.id, station);
   }
-
   const routedNodeIds = new Set<number>();
   for (const line of snapshot.lines) {
     if (line.valid) {
@@ -980,28 +1108,24 @@ function redrawOverlay(): void {
       }
     }
   }
-  const demolitionTarget =
-    activeTool === "demolish" && hoverWorld ? findDemolitionTarget(hoverWorld) : null;
   const degree = new Map<number, number>();
   for (const edge of snapshot.trackEdges) {
     degree.set(edge.fromNodeId, (degree.get(edge.fromNodeId) ?? 0) + 1);
     degree.set(edge.toNodeId, (degree.get(edge.toNodeId) ?? 0) + 1);
   }
   for (const node of snapshot.trackNodes) {
-    const station = node.stationId === null
-      ? undefined
-      : snapshot.stations.find((candidate) => candidate.id === node.stationId);
+    const station = node.stationId === null ? undefined : stationById.get(node.stationId);
     if (!station && routedNodeIds.has(node.id) && activeTool !== "track") {
       continue;
     }
     if (station) {
       const formColour =
         station.form === "ground" ? 0x1e7f78 : station.form === "elevated" ? 0xd08936 : 0x625987;
-      overlayGraphics
+      staticOverlayGraphics
         .circle(node.xM, node.yM, 185)
         .fill({ color: 0xf8f4e9, alpha: 0.98 })
         .stroke({ color: formColour, width: 58, alpha: 0.98 });
-      overlayGraphics
+      staticOverlayGraphics
         .circle(node.xM, node.yM, 68)
         .fill({ color: formColour, alpha: 1 });
       const label = new Text({
@@ -1016,30 +1140,85 @@ function redrawOverlay(): void {
       });
       label.anchor.set(0.5, 1);
       label.position.set(node.xM, node.yM - 195);
-      overlayLabels.addChild(label);
+      staticOverlayLabels.addChild(label);
     } else {
       const junction = (degree.get(node.id) ?? 0) >= 3;
-      overlayGraphics
+      staticOverlayGraphics
         .circle(node.xM, node.yM, junction ? 105 : 72)
         .fill({ color: junction ? 0xe2553f : 0x17252c, alpha: 0.98 })
         .stroke({ color: 0xf8f4e9, width: 24, alpha: 0.95 });
     }
-    if (node.id === trackStartNodeId) {
-      overlayGraphics
-        .circle(node.xM, node.yM, 290)
+  }
+
+  if (!snapshot.settlement) {
+    for (const [index, candidate] of snapshot.candidates.entries()) {
+      staticOverlayGraphics
+        .circle(candidate.xM, candidate.yM, 185)
+        .fill({ color: 0xf6f0df, alpha: 0.96 })
+        .stroke({ width: 44, color: 0xe2553f, alpha: 0.96 });
+      staticOverlayGraphics
+        .circle(candidate.xM, candidate.yM, 54)
+        .fill({ color: 0xe2553f, alpha: 0.95 });
+      const label = new Text({
+        text: String(index + 1),
+        style: {
+          fontFamily: "Segoe UI, sans-serif",
+          fontSize: 155,
+          fontWeight: "800",
+          fill: 0xffffff,
+        },
+      });
+      label.anchor.set(0.5);
+      label.position.set(candidate.xM, candidate.yM - 10);
+      staticOverlayLabels.addChild(label);
+    }
+  } else {
+    const site = snapshot.settlement;
+    staticOverlayGraphics
+      .circle(site.xM, site.yM, 150)
+      .stroke({ color: 0x1e7f78, width: 34, alpha: 0.55 });
+  }
+  return true;
+}
+
+function redrawDynamicOverlay(): void {
+  if (!dynamicOverlayGraphics || !dynamicOverlayLabels || !snapshot) {
+    return;
+  }
+  dynamicOverlayGraphics.clear();
+  dynamicOverlayLabels.removeChildren().forEach((child) => child.destroy());
+
+  const stationById = new Map<number, Station>();
+  for (const station of snapshot.stations) {
+    stationById.set(station.id, station);
+  }
+
+  if (activeTool === "inspect" && selectedEdgeId !== null) {
+    const selected = snapshot.trackEdges.find((edge) => edge.id === selectedEdgeId);
+    const points = selected ? edgeCurve(selected) : null;
+    if (points) {
+      strokePolyline(dynamicOverlayGraphics, points, 0xf8f4e9, 124, 0.72);
+      strokePolyline(dynamicOverlayGraphics, points, 0xe2553f, 54, 0.96);
+    }
+  }
+
+  if (activeTool === "track" && trackStartNodeId !== null) {
+    const startNode = snapshot.trackNodes.find((node) => node.id === trackStartNodeId);
+    if (startNode) {
+      dynamicOverlayGraphics
+        .circle(startNode.xM, startNode.yM, 290)
         .stroke({ color: 0xe2553f, width: 42, alpha: 0.94 });
     }
   }
 
-  if (activeTool === "track" && trackStartNodeId !== null && trackAngleOptions.length > 0) {
+  if (
+    activeTool === "track" &&
+    trackStartNodeId !== null &&
+    selectedTrackHeadingDegrees !== null
+  ) {
     const sourceNode = snapshot.trackNodes.find((node) => node.id === trackStartNodeId);
     if (sourceNode) {
-      drawAngleHandles(
-        sourceNode,
-        trackAngleOptions,
-        selectedTrackHeadingDegrees,
-        0x19736d,
-      );
+      drawSourceAngleHandle(sourceNode, selectedTrackHeadingDegrees, 0x19736d);
     }
   }
   if (
@@ -1068,27 +1247,29 @@ function redrawOverlay(): void {
     if (station) {
       const node = snapshot.trackNodes.find((candidate) => candidate.id === station.nodeId);
       if (node) {
-        overlayGraphics
+        dynamicOverlayGraphics
           .circle(node.xM, node.yM, 330)
           .stroke({ color: 0x19736d, width: 54, alpha: 0.94 });
       }
     }
   }
 
+  const demolitionTarget =
+    activeTool === "demolish" && hoverWorld ? findDemolitionTarget(hoverWorld) : null;
   if (demolitionTarget) {
     if (demolitionTarget.kind === "edge") {
       const edge = snapshot.trackEdges.find((candidate) => candidate.id === demolitionTarget.id);
       const points = edge ? edgeCurve(edge) : null;
       if (points) {
-        strokePolyline(overlayGraphics, points, 0xf8f4e9, 126, 0.7);
-        strokePolyline(overlayGraphics, points, 0xc9412f, 56, 0.96);
+        strokePolyline(dynamicOverlayGraphics, points, 0xf8f4e9, 126, 0.7);
+        strokePolyline(dynamicOverlayGraphics, points, 0xc9412f, 56, 0.96);
       }
     } else {
       const node = snapshot.trackNodes.find(
         (candidate) => candidate.id === demolitionTarget.nodeId,
       );
       if (node) {
-        overlayGraphics
+        dynamicOverlayGraphics
           .circle(node.xM, node.yM, 330)
           .stroke({ color: 0xc9412f, width: 58, alpha: 0.94 });
       }
@@ -1099,7 +1280,7 @@ function redrawOverlay(): void {
     const node = nearestTrackNode(hoverWorld, 380);
     if (node) {
       const line = snapshot.lines.find((candidate) => candidate.id === selectedLineId);
-      overlayGraphics
+      dynamicOverlayGraphics
         .circle(node.xM, node.yM, 330)
         .stroke({ color: line ? colorNumber(line.color) : 0xe2553f, width: 48, alpha: 0.9 });
     }
@@ -1108,15 +1289,15 @@ function redrawOverlay(): void {
   for (const train of snapshot.trains) {
     const line = snapshot.lines.find((candidate) => candidate.id === train.lineId);
     const trainColour = line ? colorNumber(line.color) : 0x17252c;
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(train.xM, train.yM, 145)
       .fill({ color: trainColour, alpha: 0.98 })
       .stroke({ color: 0xffffff, width: 34, alpha: 0.96 });
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(train.xM, train.yM, 70)
       .fill({ color: 0xf8f4e9, alpha: 0.96 });
     if (train.blocked) {
-      overlayGraphics
+      dynamicOverlayGraphics
         .circle(train.xM, train.yM, 205)
         .stroke({ color: 0xe2553f, width: 28, alpha: 0.88 });
     }
@@ -1141,20 +1322,21 @@ function redrawOverlay(): void {
     if (passenger.id % pedestrianStride !== 0) {
       continue;
     }
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(passenger.xM, passenger.yM, 36)
       .fill({ color: 0xf8f4e9, alpha: 0.95 })
       .stroke({ color: 0x17252c, width: 14, alpha: 0.72 });
   }
+  const activeWaitingLabels = new Set<number>();
   for (const [stationId, count] of waitingByStation) {
-    const station = snapshot.stations.find((candidate) => candidate.id === stationId);
+    const station = stationById.get(stationId);
     if (!station) {
       continue;
     }
     const visibleDots = Math.min(count, 8);
     for (let index = 0; index < visibleDots; index += 1) {
       const angle = (index / 8) * Math.PI * 2 - Math.PI / 2;
-      overlayGraphics
+      dynamicOverlayGraphics
         .circle(
           station.xM + Math.cos(angle) * 285,
           station.yM + Math.sin(angle) * 285,
@@ -1164,19 +1346,32 @@ function redrawOverlay(): void {
         .stroke({ color: 0x17252c, width: 18, alpha: 0.78 });
     }
     if (count > 8) {
-      const label = new Text({
-        text: `${count} 人候车`,
-        style: {
-          fontFamily: "Segoe UI, sans-serif",
-          fontSize: 118,
-          fontWeight: "700",
-          fill: 0x17252c,
-          stroke: { color: 0xf8f4e9, width: 24 },
-        },
-      });
-      label.anchor.set(0.5, 0);
+      let label = waitingCountLabels.get(stationId);
+      if (!label) {
+        label = new Text({
+          text: `${count} 人候车`,
+          style: {
+            fontFamily: "Segoe UI, sans-serif",
+            fontSize: 118,
+            fontWeight: "700",
+            fill: 0x17252c,
+            stroke: { color: 0xf8f4e9, width: 24 },
+          },
+        });
+        label.anchor.set(0.5, 0);
+        waitingCountLayer.addChild(label);
+        waitingCountLabels.set(stationId, label);
+      } else if (label.text !== `${count} 人候车`) {
+        label.text = `${count} 人候车`;
+      }
       label.position.set(station.xM, station.yM + 350);
-      overlayLabels.addChild(label);
+      label.visible = true;
+      activeWaitingLabels.add(stationId);
+    }
+  }
+  for (const [stationId, label] of waitingCountLabels) {
+    if (!activeWaitingLabels.has(stationId)) {
+      label.visible = false;
     }
   }
 
@@ -1189,66 +1384,56 @@ function redrawOverlay(): void {
     );
     const good = currentTrackQuote.valid && currentTrackQuote.affordable;
     const previewColour = good ? 0x1e9a8c : 0xe2553f;
-    strokePolyline(overlayGraphics, previewPoints, 0xffffff, 112, 0.78);
-    strokePolyline(overlayGraphics, previewPoints, previewColour, 68, 0.94);
-    overlayGraphics
+    strokePolyline(dynamicOverlayGraphics, previewPoints, 0xffffff, 112, 0.78);
+    strokePolyline(dynamicOverlayGraphics, previewPoints, previewColour, 68, 0.94);
+    dynamicOverlayGraphics
       .circle(currentTrackQuote.to.x, currentTrackQuote.to.y, 115)
       .fill({ color: previewColour, alpha: 0.94 })
       .stroke({ color: 0xffffff, width: 28, alpha: 0.9 });
   }
 
-  if (!snapshot.settlement) {
-    for (const [index, candidate] of snapshot.candidates.entries()) {
-      const hovered =
-        hoverWorld !== null && Math.hypot(hoverWorld.x - candidate.xM, hoverWorld.y - candidate.yM) < 420;
-      overlayGraphics
-        .circle(candidate.xM, candidate.yM, hovered ? 235 : 185)
-        .fill({ color: hovered ? 0xfff8ed : 0xf6f0df, alpha: 0.96 })
-        .stroke({ width: hovered ? 58 : 44, color: 0xe2553f, alpha: 0.96 });
-      overlayGraphics
-        .circle(candidate.xM, candidate.yM, 54)
-        .fill({ color: 0xe2553f, alpha: 0.95 });
-      const label = new Text({
-        text: String(index + 1),
-        style: {
-          fontFamily: "Segoe UI, sans-serif",
-          fontSize: 155,
-          fontWeight: "800",
-          fill: 0xffffff,
-        },
-      });
-      label.anchor.set(0.5);
-      label.position.set(candidate.xM, candidate.yM - 10);
-      overlayLabels.addChild(label);
+  if (!snapshot.settlement && hoverWorld) {
+    for (const candidate of snapshot.candidates) {
+      if (Math.hypot(hoverWorld.x - candidate.xM, hoverWorld.y - candidate.yM) < 420) {
+        dynamicOverlayGraphics
+          .circle(candidate.xM, candidate.yM, 235)
+          .stroke({ width: 58, color: 0xe2553f, alpha: 0.96 });
+      }
     }
-  } else {
-    const site = snapshot.settlement;
-    overlayGraphics
-      .circle(site.xM, site.yM, 150)
-      .stroke({ color: 0x1e7f78, width: 34, alpha: 0.55 });
   }
 
   if (activeTool === "station" && hoverWorld && currentStationQuote) {
     const good = currentStationQuote.valid && currentStationQuote.affordable;
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(hoverWorld.x, hoverWorld.y, currentStationQuote.footprintRadiusM)
       .fill({ color: good ? 0x1e9a8c : 0xe2553f, alpha: 0.12 })
       .stroke({ color: good ? 0x1e9a8c : 0xe2553f, width: 48, alpha: 0.9 });
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(hoverWorld.x, hoverWorld.y, 82)
       .fill({ color: good ? 0x1e9a8c : 0xe2553f, alpha: 0.94 });
   }
 
   if (activeTool === "survey" && hoverWorld) {
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(hoverWorld.x, hoverWorld.y, surveyRadiusM)
       .fill({ color: 0xe2553f, alpha: 0.075 })
       .stroke({ width: 46, color: 0xe2553f, alpha: 0.86 });
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(hoverWorld.x, hoverWorld.y, 58)
       .fill({ color: 0xe2553f, alpha: 0.95 });
   }
 }
+
+function redrawOverlay(forceStatic = false): boolean {
+  if (!snapshot || !staticOverlayGraphics || !dynamicOverlayGraphics) {
+    return false;
+  }
+  const staticChanged = redrawStaticOverlay(forceStatic);
+  redrawDynamicOverlay();
+  requestRender();
+  return staticChanged;
+}
+
 function applyCamera(): void {
   if (!worldLayer) {
     return;
@@ -1269,6 +1454,7 @@ function applyCamera(): void {
   worldLayer.scale.set(camera.scale);
   canvasHost.dataset.cameraX = String(Math.round(camera.x));
   canvasHost.dataset.cameraY = String(Math.round(camera.y));
+  requestRender();
 }
 
 function fitMap(): void {
@@ -1345,6 +1531,7 @@ function setTerrainPixels(pixels: Uint8Array): void {
   mapSprite.position.set(0, 0);
   mapSprite.width = snapshot.widthMeters;
   mapSprite.height = snapshot.widthMeters;
+  requestRender();
 }
 
 function applyCurrentTerrain(): void {
@@ -1378,6 +1565,7 @@ function setTool(tool: ToolMode): void {
   currentTrackQuote = null;
   if (tool !== "track") {
     trackStartNodeId = null;
+    trackAngleDrag = null;
     trackAngleOptions = [];
     selectedTrackHeadingDegrees = null;
     trackTargetAngleOptions = [];
@@ -1441,7 +1629,9 @@ function updateCursor(): void {
   if (!app) {
     return;
   }
-  if (panState) {
+  if (trackAngleDrag) {
+    app.canvas.style.cursor = "grabbing";
+  } else if (panState) {
     app.canvas.style.cursor = "grabbing";
   } else if (activeTool === "pan") {
     app.canvas.style.cursor = "grab";
@@ -1548,11 +1738,18 @@ function onPointerMove(event: PointerEvent): void {
     applyCamera();
     return;
   }
+  if (trackAngleDrag) {
+    updateSourceAngleDrag(screenToWorld(event.clientX, event.clientY));
+    return;
+  }
   if (!snapshot) {
     return;
   }
   const world = screenToWorld(event.clientX, event.clientY);
   hoverWorld = world;
+  if (activeTool === "track") {
+    app.canvas.style.cursor = isOverSourceAngleHandle(world) ? "grab" : "crosshair";
+  }
   statusCoordinates.textContent = `${(world.x / 1000).toFixed(2)} km, ${(world.y / 1000).toFixed(2)} km`;
   if (activeTool === "station") {
     requestStationQuote();
@@ -1620,7 +1817,9 @@ function onPointerDown(event: PointerEvent): void {
       buildStationAtCursor();
     }
   } else if (activeTool === "track") {
-    performTrackClick();
+    if (!startSourceAngleDrag(world, event)) {
+      performTrackClick();
+    }
   } else if (activeTool === "line") {
     addLineWaypointAtCursor();
   } else if (activeTool === "survey") {
@@ -1636,6 +1835,15 @@ function onPointerDown(event: PointerEvent): void {
 }
 
 function onPointerUp(event: PointerEvent): void {
+  if (trackAngleDrag && trackAngleDrag.pointerId === event.pointerId) {
+    trackAngleDrag = null;
+    if (app.canvas.hasPointerCapture(event.pointerId)) {
+      app.canvas.releasePointerCapture(event.pointerId);
+    }
+    updateCursor();
+    requestTrackQuote(true);
+    return;
+  }
   if (panState && panState.pointerId === event.pointerId) {
     panState = null;
     if (app.canvas.hasPointerCapture(event.pointerId)) {
@@ -1758,6 +1966,9 @@ async function saveCurrentToSlot(createNew: boolean, silent = false): Promise<vo
     }
     return;
   }
+  if (!createNew && silent && snapshot.revision === lastSavedRevision) {
+    return;
+  }
   if (savingPromise) {
     await savingPromise;
     return;
@@ -1770,6 +1981,7 @@ async function saveCurrentToSlot(createNew: boolean, silent = false): Promise<vo
       createNew || currentSaveId === null
         ? `save-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`
         : currentSaveId;
+    const savedRevision = snapshot!.revision;
     const raw = game!.save_bytes();
     const bytes = raw.buffer.slice(
       raw.byteOffset,
@@ -1796,6 +2008,7 @@ async function saveCurrentToSlot(createNew: boolean, silent = false): Promise<vo
     currentSaveName = name;
     currentSaveNameInput.value = name;
     lastAutosaveAt = performance.now();
+    lastSavedRevision = savedRevision;
     if (!saveModal.hidden) {
       await renderSaveList();
     }
@@ -1829,13 +2042,14 @@ async function loadSaveRecord(record: SaveRecord): Promise<void> {
     currentStationQuote = null;
     currentTrackQuote = null;
     trackStartNodeId = null;
+    trackAngleDrag = null;
     selectedStationId = null;
     selectedLineId = null;
     selectedEdgeId = null;
     currentProbe = null;
     hoverWorld = null;
     simulationCarry = 0;
-    lastRevision = -1;
+    lastStaticOverlaySignature = "";
     viewMode = "surface";
     trackMode = "auto";
     currentSaveId = record.id;
@@ -1856,6 +2070,7 @@ async function loadSaveRecord(record: SaveRecord): Promise<void> {
     setTool(snapshot.lines.length > 0 ? "line" : "inspect");
     closeSaveModal();
     lastAutosaveAt = performance.now();
+    lastSavedRevision = snapshot.revision;
     showToast(`已读取存档“${record.name}”`);
   } catch (error) {
     showToast(`读取失败：${errorMessage(error)}`, "error");
@@ -2057,13 +2272,14 @@ async function startNewGame(): Promise<void> {
     currentStationQuote = null;
     currentTrackQuote = null;
     trackStartNodeId = null;
+    trackAngleDrag = null;
     selectedStationId = null;
     selectedLineId = null;
     selectedEdgeId = null;
     currentProbe = null;
     hoverWorld = null;
     simulationCarry = 0;
-    lastRevision = -1;
+    lastStaticOverlaySignature = "";
     viewMode = "surface";
     trackMode = "auto";
     currentSaveId = null;
@@ -2071,6 +2287,7 @@ async function startNewGame(): Promise<void> {
     currentSaveNameInput.value = currentSaveName;
     goalAnnounced = false;
     lastAutosaveAt = performance.now();
+    lastSavedRevision = snapshot.revision;
     document.querySelectorAll<HTMLButtonElement>("#view-controls button").forEach((button) => {
       button.classList.toggle("active", button.dataset.view === "surface");
     });
@@ -2162,6 +2379,16 @@ function bindUi(): void {
       showToast(errorMessage(error), "error");
       updateNodeHeadingControl();
     }
+  });
+
+  trackAngleSlider.addEventListener("input", () => {
+    if (selectedTrackHeadingDegrees === null) {
+      return;
+    }
+    selectedTrackHeadingDegrees = Number(trackAngleSlider.value);
+    updateTrackAngleUi();
+    requestTrackQuote(true);
+    redrawOverlay();
   });
 
   newLineButton.addEventListener("click", createNewLine);
@@ -2325,6 +2552,7 @@ async function initPixi(): Promise<void> {
     background: "#c8c5b6",
     antialias: true,
     autoDensity: true,
+    autoStart: false,
     resolution: Math.min(window.devicePixelRatio || 1, 2),
     resizeTo: window,
   });
@@ -2332,9 +2560,18 @@ async function initPixi(): Promise<void> {
   worldLayer = new Container();
   terrainLayer = new Container();
   overlayLayer = new Container();
-  overlayGraphics = new Graphics();
-  overlayLabels = new Container();
-  overlayLayer.addChild(overlayGraphics, overlayLabels);
+  staticOverlayGraphics = new Graphics();
+  dynamicOverlayGraphics = new Graphics();
+  staticOverlayLabels = new Container();
+  dynamicOverlayLabels = new Container();
+  waitingCountLayer = new Container();
+  overlayLayer.addChild(
+    staticOverlayGraphics,
+    dynamicOverlayGraphics,
+    waitingCountLayer,
+    staticOverlayLabels,
+    dynamicOverlayLabels,
+  );
   worldLayer.addChild(terrainLayer, overlayLayer);
   app.stage.addChild(worldLayer);
 
@@ -2386,28 +2623,39 @@ function animate(now: number): void {
     }
   }
   if (game && snapshot) {
+    let advanced = false;
     if (simulationSpeed > 0) {
       simulationCarry += delta * simulationSpeed;
       const wholeMilliseconds = Math.floor(simulationCarry);
       if (wholeMilliseconds > 0) {
         simulationCarry -= wholeMilliseconds;
         game.advance_ms(wholeMilliseconds);
+        advanced = true;
       }
     }
-    const snapshotInterval =
-      snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0 ? 60 : 125;
-    if (now - lastSnapshotAt > snapshotInterval) {
-      lastSnapshotAt = now;
-      refreshSnapshot();
+    if (advanced) {
+      const snapshotInterval =
+        snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0
+          ? SNAPSHOT_INTERVAL_ACTIVE_MS
+          : SNAPSHOT_INTERVAL_IDLE_MS;
+      if (now - lastSnapshotAt >= snapshotInterval) {
+        lastSnapshotAt = now;
+        refreshSnapshot();
+      }
     }
     if (
       snapshot.settlement &&
       !savingPromise &&
-      now - lastAutosaveAt > 15_000
+      snapshot.revision !== lastSavedRevision &&
+      now - lastAutosaveAt > AUTOSAVE_INTERVAL_MS
     ) {
       lastAutosaveAt = now;
       void saveCurrentToSlot(false, true);
     }
+  }
+  if (renderRequested) {
+    renderRequested = false;
+    app.render();
   }
   requestAnimationFrame(animate);
 }
@@ -2454,7 +2702,7 @@ function currentStationInput(): {
     form: stationFormSelect.value as StationForm,
     templateId: stationTemplateSelect.value,
     platformLengthCars: Number(stationPlatformLengthSelect.value),
-    lineCapacity: Math.max(1, Math.min(12, Math.round(Number(stationLineCapacityInput.value) || 1))),
+    lineCapacity: Math.max(1, Math.min(255, Math.round(Number(stationLineCapacityInput.value) || 1))),
   };
 }
 
@@ -2521,6 +2769,7 @@ function updateNodeHeadingControl(): void {
   const node = snapshot.trackNodes.find((candidate) => candidate.id === trackStartNodeId);
   if (!node) {
     trackStartNodeId = null;
+    trackAngleDrag = null;
     nodeHeadingBox.hidden = true;
     return;
   }
@@ -2532,7 +2781,7 @@ function updateNodeHeadingControl(): void {
   if (node.headingRad === null) {
     nodeHeadingLabel.textContent = "自动";
   } else {
-    const degrees = Math.round((node.headingRad * 180) / Math.PI);
+    const degrees = Math.round(((node.headingRad * 180) / Math.PI) * 10) / 10;
     nodeHeadingInput.value = String(degrees);
     nodeHeadingLabel.textContent = `${degrees}°`;
   }
@@ -2801,6 +3050,40 @@ function angleOffsetLabel(offsetDegrees: number): string {
   return `${offsetDegrees > 0 ? "+" : ""}${offsetDegrees}°`;
 }
 
+function normalizeDegrees(degrees: number): number {
+  return (normalizeAngle((degrees * Math.PI) / 180) * 180) / Math.PI;
+}
+
+function formatHeadingValue(degrees: number): string {
+  const normalized = Math.round(normalizeDegrees(degrees) * 10) / 10;
+  const value = Number.isInteger(normalized) ? String(normalized) : normalized.toFixed(1);
+  return `${normalized > 0 ? "+" : ""}${value}°`;
+}
+
+function sourceAngleHandlePoint(node: TrackNode, headingDegrees: number): TrackPoint {
+  const radians = (headingDegrees * Math.PI) / 180;
+  return {
+    x: node.xM + Math.cos(radians) * TRACK_ANGLE_HANDLE_RADIUS,
+    y: node.yM + Math.sin(radians) * TRACK_ANGLE_HANDLE_RADIUS,
+  };
+}
+
+function isOverSourceAngleHandle(point: TrackPoint): boolean {
+  if (
+    activeTool !== "track" ||
+    trackStartNodeId === null ||
+    selectedTrackHeadingDegrees === null
+  ) {
+    return false;
+  }
+  const node = snapshot?.trackNodes.find((candidate) => candidate.id === trackStartNodeId);
+  if (!node) {
+    return false;
+  }
+  const handle = sourceAngleHandlePoint(node, selectedTrackHeadingDegrees);
+  return Math.hypot(point.x - handle.x, point.y - handle.y) <= 220;
+}
+
 function incidentAngles(node: TrackNode): number[] {
   if (!snapshot) {
     return [];
@@ -2879,7 +3162,15 @@ function updateTrackAngleUi(): void {
   trackAngleBox.hidden = trackAngleOptions.length === 0;
   trackTargetAngleBox.hidden = trackTargetAngleOptions.length === 0;
 
-  const sourceLabel = renderAnglePicker(
+  const normalizedDegrees =
+    selectedTrackHeadingDegrees === null
+      ? 0
+      : normalizeDegrees(selectedTrackHeadingDegrees);
+  if (document.activeElement !== trackAngleSlider) {
+    trackAngleSlider.value = normalizedDegrees.toFixed(1);
+  }
+
+  renderAnglePicker(
     trackAngleOptionsContainer,
     trackAngleOptions,
     selectedTrackHeadingDegrees,
@@ -2890,8 +3181,23 @@ function updateTrackAngleUi(): void {
       redrawOverlay();
     },
   );
+  const matchedOption = trackAngleOptions.find(
+    (option) =>
+      selectedTrackHeadingDegrees !== null &&
+      Math.abs(
+        normalizeAngle(
+          ((option.headingDegrees - selectedTrackHeadingDegrees) * Math.PI) / 180,
+        ),
+      ) < 0.001,
+  );
   trackAngleLabel.textContent =
-    sourceLabel === "直行" ? "沿原线直行" : `选择：${sourceLabel}`;
+    selectedTrackHeadingDegrees === null
+      ? "沿原线直行"
+      : matchedOption?.offsetDegrees === 0
+        ? "沿原线直行"
+        : matchedOption
+          ? matchedOption.label
+          : formatHeadingValue(selectedTrackHeadingDegrees);
 
   const targetLabel = renderAnglePicker(
     trackTargetAngleOptionsContainer,
@@ -2952,10 +3258,9 @@ function prepareTrackTargetAngles(node: TrackNode, chordHeading: number): void {
 }
 
 function angleHandlePoint(node: TrackNode, option: TrackAngleOption): TrackPoint {
-  const radius = 540;
   return {
-    x: node.xM + Math.cos(option.handleRadians) * radius,
-    y: node.yM + Math.sin(option.handleRadians) * radius,
+    x: node.xM + Math.cos(option.handleRadians) * TRACK_ANGLE_HANDLE_RADIUS,
+    y: node.yM + Math.sin(option.handleRadians) * TRACK_ANGLE_HANDLE_RADIUS,
   };
 }
 function drawAngleHandles(
@@ -2971,11 +3276,11 @@ function drawAngleHandles(
         normalizeAngle(((option.headingDegrees - selectedDegrees) * Math.PI) / 180),
       ) < 0.002;
     const handle = angleHandlePoint(node, option);
-    overlayGraphics
+    dynamicOverlayGraphics
       .moveTo(node.xM, node.yM)
       .lineTo(handle.x, handle.y)
       .stroke({ color: colour, width: 18, alpha: 0.36 });
-    overlayGraphics
+    dynamicOverlayGraphics
       .circle(handle.x, handle.y, selected ? 124 : 102)
       .fill({ color: selected ? colour : 0xf8f4e9, alpha: 0.98 })
       .stroke({ color: colour, width: 36, alpha: 0.96 });
@@ -2991,8 +3296,58 @@ function drawAngleHandles(
     });
     label.anchor.set(0.5);
     label.position.set(handle.x, handle.y);
-    overlayLabels.addChild(label);
+    dynamicOverlayLabels.addChild(label);
   }
+}
+
+function drawSourceAngleHandle(node: TrackNode, headingDegrees: number, colour: number): void {
+  const handle = sourceAngleHandlePoint(node, headingDegrees);
+  dynamicOverlayGraphics
+    .moveTo(node.xM, node.yM)
+    .lineTo(handle.x, handle.y)
+    .stroke({ color: colour, width: 24, alpha: 0.64 });
+  dynamicOverlayGraphics
+    .circle(handle.x, handle.y, 136)
+    .fill({ color: colour, alpha: 0.98 })
+    .stroke({ color: 0xf8f4e9, width: 30, alpha: 0.96 });
+  const label = new Text({
+    text: formatHeadingValue(headingDegrees),
+    style: {
+      fontFamily: "Manrope, Microsoft YaHei, sans-serif",
+      fontSize: 86,
+      fontWeight: "800",
+      fill: 0xffffff,
+    },
+  });
+  label.anchor.set(0.5);
+  label.position.set(handle.x, handle.y);
+  dynamicOverlayLabels.addChild(label);
+}
+
+function startSourceAngleDrag(point: TrackPoint, event: PointerEvent): boolean {
+  if (!isOverSourceAngleHandle(point) || trackStartNodeId === null) {
+    return false;
+  }
+  trackAngleDrag = { pointerId: event.pointerId, nodeId: trackStartNodeId };
+  app.canvas.setPointerCapture(event.pointerId);
+  app.canvas.style.cursor = "grabbing";
+  updateSourceAngleDrag(point);
+  return true;
+}
+
+function updateSourceAngleDrag(point: TrackPoint): void {
+  if (!trackAngleDrag) {
+    return;
+  }
+  const node = snapshot?.trackNodes.find((candidate) => candidate.id === trackAngleDrag?.nodeId);
+  if (!node) {
+    return;
+  }
+  selectedTrackHeadingDegrees = normalizeDegrees(
+    (Math.atan2(point.y - node.yM, point.x - node.xM) * 180) / Math.PI,
+  );
+  updateTrackAngleUi();
+  requestTrackQuote(true);
 }
 
 function requestTrackQuote(force = false): void {
@@ -3045,6 +3400,7 @@ function requestTrackQuote(force = false): void {
 
 function cancelTrackDrawing(): void {
   trackStartNodeId = null;
+  trackAngleDrag = null;
   trackAngleOptions = [];
   selectedTrackHeadingDegrees = null;
   trackTargetAngleOptions = [];
@@ -3084,21 +3440,6 @@ function performTrackClick(): void {
       showToast(errorMessage(error), "error");
     }
     return;
-  }
-
-  const startNode = snapshot.trackNodes.find((node) => node.id === trackStartNodeId);
-  if (startNode && trackAngleOptions.length > 0) {
-    const pickedAngle = trackAngleOptions.find((option) => {
-      const handle = angleHandlePoint(startNode, option);
-      return Math.hypot(hoverWorld!.x - handle.x, hoverWorld!.y - handle.y) <= 170;
-    });
-    if (pickedAngle) {
-      selectedTrackHeadingDegrees = pickedAngle.headingDegrees;
-      updateTrackAngleUi();
-      requestTrackQuote(true);
-      redrawOverlay();
-      return;
-    }
   }
 
   const nearNode = nearestTrackNode(hoverWorld, 360);
@@ -3338,7 +3679,8 @@ function applyLineService(): void {
   if (!game || !snapshot || selectedLineId === null) {
     return;
   }
-  const count = Math.max(0, Math.min(30, Math.round(Number(lineTrainCountInput.value) || 0)));
+  const requested = Math.round(Number(lineTrainCountInput.value) || 0);
+  const count = Math.max(0, Math.min(0xffff_ffff, Number.isFinite(requested) ? requested : 0));
   lineTrainCountInput.value = String(count);
   try {
     game.set_line_service_json(selectedLineId, lineCompositionSelect.value, count);

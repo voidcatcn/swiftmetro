@@ -198,6 +198,7 @@ fn finalize_state(mut state: GameState) -> Result<GameState, SaveError> {
     let live_config = GameConfig::load_embedded()
         .map_err(|error| SaveError::Decode(format!("无法读取当前经济规则：{error}")))?;
     state.config.economy = live_config.economy;
+    state.operations.ensure_unique_line_colours();
     Ok(state)
 }
 
