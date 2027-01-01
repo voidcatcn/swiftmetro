@@ -58,6 +58,10 @@ impl SwiftMetroGame {
         self.inner.snapshot_json()
     }
 
+    pub fn dynamic_snapshot_json(&self) -> String {
+        self.inner.dynamic_snapshot_json()
+    }
+
     pub fn save_bytes(&self) -> Result<Vec<u8>, JsValue> {
         swiftmetro_core::encode_game(&self.inner).map_err(js_error)
     }

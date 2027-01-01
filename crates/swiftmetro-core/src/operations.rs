@@ -380,6 +380,24 @@ pub struct Passenger {
     pub waiting_s: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassengerStateSnapshot {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    #[serde(rename = "station_id", skip_serializing_if = "Option::is_none")]
+    pub station_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassengerSnapshot {
+    pub id: u32,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub state: PassengerStateSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationsState {
     pub lines: Vec<TransitLine>,
@@ -1994,6 +2012,11 @@ fn advance_passenger_walks(
 ) -> (u32, f64) {
     let mut completed = 0_u32;
     let mut remove_indices = Vec::new();
+    let station_positions: BTreeMap<u32, (f64, f64)> = infrastructure
+        .stations
+        .iter()
+        .map(|station| (station.id, (station.x_m, station.y_m)))
+        .collect();
     for (index, passenger) in operations.passengers.iter_mut().enumerate() {
         match &mut passenger.state {
             PassengerState::WalkingToStation {
@@ -2015,9 +2038,9 @@ fn advance_passenger_walks(
                 passenger.y_m = start_y + (end_y - start_y) * progress;
                 if *remaining_s <= 0.0 {
                     let station = *station_id;
-                    if let Some(station_data) = infrastructure.station(station) {
-                        passenger.x_m = station_data.x_m;
-                        passenger.y_m = station_data.y_m;
+                    if let Some(&(x_m, y_m)) = station_positions.get(&station) {
+                        passenger.x_m = x_m;
+                        passenger.y_m = y_m;
                     }
                     passenger.waiting_s = 0.0;
                     passenger.state = PassengerState::Waiting {
@@ -2035,9 +2058,9 @@ fn advance_passenger_walks(
             } => {
                 passenger.waiting_s += dt_s;
                 *remaining_s -= dt_s;
-                if let Some(station_data) = infrastructure.station(*station_id) {
-                    passenger.x_m = station_data.x_m;
-                    passenger.y_m = station_data.y_m;
+                if let Some(&(x_m, y_m)) = station_positions.get(station_id) {
+                    passenger.x_m = x_m;
+                    passenger.y_m = y_m;
                 }
                 if *remaining_s <= 0.0 {
                     passenger.state = PassengerState::Waiting {
@@ -2071,12 +2094,28 @@ fn advance_passenger_walks(
             PassengerState::OnTrain { .. } => {}
         }
     }
-    for index in remove_indices.into_iter().rev() {
-        operations.passengers.remove(index);
+    if !remove_indices.is_empty() {
+        let mut removals = remove_indices.into_iter().peekable();
+        let mut index = 0_usize;
+        operations.passengers.retain(|_| {
+            let remove = removals.peek().is_some_and(|&next| next == index);
+            if remove {
+                removals.next();
+            }
+            index += 1;
+            !remove
+        });
     }
     let revenue = completed as f64 * config.economy.fare;
     let _ = config;
     (completed, revenue)
+}
+
+struct TrainStopIndex<'a> {
+    infrastructure: &'a InfrastructureState,
+    passenger_index: &'a [u32],
+    waiting_by_station: &'a BTreeMap<u32, Vec<usize>>,
+    station_positions: &'a BTreeMap<u32, (f64, f64)>,
 }
 
 fn advance_trains(
@@ -2089,6 +2128,21 @@ fn advance_trains(
     if operations.trains.is_empty() {
         return;
     }
+    let node_points: BTreeMap<u32, (f64, f64)> = infrastructure
+        .nodes
+        .iter()
+        .map(|node| (node.id, (node.x_m, node.y_m)))
+        .collect();
+    let edge_by_id: BTreeMap<u32, &TrackEdge> = infrastructure
+        .edges
+        .iter()
+        .map(|edge| (edge.id, edge))
+        .collect();
+    let station_positions: BTreeMap<u32, (f64, f64)> = infrastructure
+        .stations
+        .iter()
+        .map(|station| (station.id, (station.x_m, station.y_m)))
+        .collect();
     let mut edge_occupancy: BTreeMap<u32, u32> = BTreeMap::new();
     for train in &operations.trains {
         if let Some(edge_id) = train.current_edge_id {
@@ -2099,11 +2153,28 @@ fn advance_trains(
     let OperationsState {
         trains, passengers, ..
     } = operations_ref;
-    let passenger_index: BTreeMap<u32, usize> = passengers
+    let max_passenger_id = passengers
         .iter()
-        .enumerate()
-        .map(|(index, passenger)| (passenger.id, index))
-        .collect();
+        .map(|passenger| passenger.id)
+        .max()
+        .unwrap_or(0) as usize;
+    let mut passenger_index = vec![u32::MAX; max_passenger_id.saturating_add(1)];
+    let mut waiting_by_station: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, passenger) in passengers.iter().enumerate() {
+        passenger_index[passenger.id as usize] = index as u32;
+        if let PassengerState::Waiting { station_id } = passenger.state {
+            waiting_by_station
+                .entry(station_id)
+                .or_default()
+                .push(index);
+        }
+    }
+    let stop_index = TrainStopIndex {
+        infrastructure,
+        passenger_index: &passenger_index,
+        waiting_by_station: &waiting_by_station,
+        station_positions: &station_positions,
+    };
 
     for train_slot in trains.iter_mut() {
         let Some(line) = runtime.get(&train_slot.line_id) else {
@@ -2113,14 +2184,8 @@ fn advance_trains(
         if train.dwell_remaining_s > 0.0 {
             if train.pending_stop_processing {
                 if let Some(station_id) = line.stop_at_route_index.get(&train.at_node_index) {
-                    train.dwell_remaining_s = process_train_stop(
-                        &mut train,
-                        *station_id,
-                        line,
-                        infrastructure,
-                        passengers,
-                        &passenger_index,
-                    );
+                    train.dwell_remaining_s =
+                        process_train_stop(&mut train, *station_id, line, passengers, &stop_index);
                     train.pending_stop_processing = false;
                 }
             }
@@ -2139,7 +2204,7 @@ fn advance_trains(
         }
 
         if let Some(edge_id) = train.current_edge_id {
-            if let Some(edge) = infrastructure.edge(edge_id) {
+            if let Some(edge) = edge_by_id.get(&edge_id).copied() {
                 let remaining = (edge.length_m - train.progress_m).max(0.0);
                 let next_is_stop = line.stop_at_route_index.contains_key(&train.to_index);
                 let target_speed = if next_is_stop {
@@ -2168,10 +2233,9 @@ fn advance_trains(
                     }
                     train.speed_mps = 0.0;
                     if let Some(station_id) = line.stop_at_route_index.get(&arrived_index) {
-                        let station = infrastructure.station(*station_id);
-                        if let Some(station) = station {
-                            train.x_m = station.x_m;
-                            train.y_m = station.y_m;
+                        if let Some(&(x_m, y_m)) = station_positions.get(station_id) {
+                            train.x_m = x_m;
+                            train.y_m = y_m;
                         }
                         train.pending_stop_processing = true;
                         train.dwell_remaining_s = 0.2;
@@ -2185,16 +2249,21 @@ fn advance_trains(
                         from_index,
                         to_index,
                         line,
-                        infrastructure,
+                        &node_points,
                     );
                 }
             }
         }
         for passenger_id in &train.passenger_ids {
-            if let Some(&index) = passenger_index.get(passenger_id) {
-                passengers[index].x_m = train.x_m;
-                passengers[index].y_m = train.y_m;
+            let Some(&index) = passenger_index.get(*passenger_id as usize) else {
+                continue;
+            };
+            if index == u32::MAX {
+                continue;
             }
+            let passenger = &mut passengers[index as usize];
+            passenger.x_m = train.x_m;
+            passenger.y_m = train.y_m;
         }
         *train_slot = train;
     }
@@ -2267,7 +2336,7 @@ fn update_train_position(
     from_index: usize,
     to_index: usize,
     line: &LineRuntime,
-    infrastructure: &InfrastructureState,
+    node_points: &BTreeMap<u32, (f64, f64)>,
 ) {
     let (Some(from_node_id), Some(to_node_id)) = (
         line.route_nodes.get(from_index),
@@ -2275,14 +2344,14 @@ fn update_train_position(
     ) else {
         return;
     };
-    let Some(from_node) = infrastructure.node(*from_node_id) else {
+    let Some(&(from_x, from_y)) = node_points.get(from_node_id) else {
         return;
     };
-    let Some(to_node) = infrastructure.node(*to_node_id) else {
+    let Some(&(to_x, to_y)) = node_points.get(to_node_id) else {
         return;
     };
-    let p0 = crate::infrastructure::Point::new(from_node.x_m, from_node.y_m);
-    let p3 = crate::infrastructure::Point::new(to_node.x_m, to_node.y_m);
+    let p0 = crate::infrastructure::Point::new(from_x, from_y);
+    let p3 = crate::infrastructure::Point::new(to_x, to_y);
     let ratio = (train.progress_m / edge.length_m.max(1.0)).clamp(0.0, 1.0);
     let (t, reverse) = if edge.from_node_id == *from_node_id && edge.to_node_id == *to_node_id {
         (ratio, false)
@@ -2307,21 +2376,25 @@ fn process_train_stop(
     train: &mut Train,
     station_id: u32,
     _line: &LineRuntime,
-    infrastructure: &InfrastructureState,
     passengers: &mut [Passenger],
-    passenger_index: &BTreeMap<u32, usize>,
+    stop_index: &TrainStopIndex<'_>,
 ) -> f64 {
-    let station = infrastructure.station(station_id);
-    let station_x = station.map(|station| station.x_m).unwrap_or(train.x_m);
-    let station_y = station.map(|station| station.y_m).unwrap_or(train.y_m);
+    let (station_x, station_y) = stop_index
+        .station_positions
+        .get(&station_id)
+        .copied()
+        .unwrap_or((train.x_m, train.y_m));
     let mut remaining_onboard = Vec::with_capacity(train.passenger_ids.len());
     let mut alighted = 0_u32;
     let current_line = train.line_id;
     for passenger_id in train.passenger_ids.drain(..) {
-        let Some(&index) = passenger_index.get(&passenger_id) else {
+        let Some(&index) = stop_index.passenger_index.get(passenger_id as usize) else {
             continue;
         };
-        let passenger = &mut passengers[index];
+        if index == u32::MAX {
+            continue;
+        }
+        let passenger = &mut passengers[index as usize];
         let Some(leg) = passenger.plan.get(passenger.leg_index) else {
             continue;
         };
@@ -2332,8 +2405,12 @@ fn process_train_stop(
         passenger.x_m = station_x;
         passenger.y_m = station_y;
         if let Some(next_leg) = passenger.plan.get(passenger.leg_index + 1) {
-            let transfer_s =
-                platform_transfer_time(infrastructure, station_id, current_line, next_leg.line_id);
+            let transfer_s = platform_transfer_time(
+                stop_index.infrastructure,
+                station_id,
+                current_line,
+                next_leg.line_id,
+            );
             passenger.leg_index += 1;
             passenger.state = PassengerState::Transferring {
                 station_id,
@@ -2360,30 +2437,33 @@ fn process_train_stop(
         .saturating_sub(train.passenger_ids.len() as u32);
     let mut boarded = 0_u32;
     if available > 0 {
-        for passenger in passengers.iter_mut() {
-            if boarded >= available {
-                break;
+        if let Some(waiting_indices) = stop_index.waiting_by_station.get(&station_id) {
+            for &index in waiting_indices {
+                if boarded >= available {
+                    break;
+                }
+                let passenger = &mut passengers[index];
+                let PassengerState::Waiting {
+                    station_id: waiting_station,
+                } = passenger.state
+                else {
+                    continue;
+                };
+                if waiting_station != station_id {
+                    continue;
+                }
+                let Some(leg) = passenger.plan.get(passenger.leg_index) else {
+                    continue;
+                };
+                if leg.line_id != train.line_id || leg.board_station_id != station_id {
+                    continue;
+                }
+                passenger.state = PassengerState::OnTrain { train_id: train.id };
+                passenger.x_m = train.x_m;
+                passenger.y_m = train.y_m;
+                train.passenger_ids.push(passenger.id);
+                boarded += 1;
             }
-            let PassengerState::Waiting {
-                station_id: waiting_station,
-            } = passenger.state
-            else {
-                continue;
-            };
-            if waiting_station != station_id {
-                continue;
-            }
-            let Some(leg) = passenger.plan.get(passenger.leg_index) else {
-                continue;
-            };
-            if leg.line_id != train.line_id || leg.board_station_id != station_id {
-                continue;
-            }
-            passenger.state = PassengerState::OnTrain { train_id: train.id };
-            passenger.x_m = train.x_m;
-            passenger.y_m = train.y_m;
-            train.passenger_ids.push(passenger.id);
-            boarded += 1;
         }
     }
     (STOP_DWELL_BASE_S + (alighted + boarded) as f64 * STOP_DWELL_PER_PASSENGER_S).min(18.0)
@@ -2420,14 +2500,36 @@ pub fn step_operations(
     }
 }
 
-pub fn passengers_for_snapshot(operations: &OperationsState) -> Vec<Passenger> {
+fn passenger_snapshot(passenger: &Passenger) -> PassengerSnapshot {
+    let (kind, station_id) = match &passenger.state {
+        PassengerState::WalkingToStation { .. } => ("walkingToStation", None),
+        PassengerState::Waiting { station_id } => ("waiting", Some(*station_id)),
+        PassengerState::OnTrain { .. } => ("onTrain", None),
+        PassengerState::Transferring { station_id, .. } => ("transferring", Some(*station_id)),
+        PassengerState::WalkingToDestination { .. } => ("walkingToDestination", None),
+    };
+    PassengerSnapshot {
+        id: passenger.id,
+        x_m: passenger.x_m,
+        y_m: passenger.y_m,
+        state: PassengerStateSnapshot { kind, station_id },
+    }
+}
+
+pub fn passengers_for_snapshot(operations: &OperationsState) -> Vec<PassengerSnapshot> {
     let total = operations.passengers.len();
     if total <= MAX_RENDERED_PASSENGERS {
-        return operations.passengers.clone();
+        return operations
+            .passengers
+            .iter()
+            .map(passenger_snapshot)
+            .collect();
     }
     // 仅限制前端绘制样本，不限制模拟中的真实乘客数量；均匀抽样避免只看到早期乘客。
     (0..MAX_RENDERED_PASSENGERS)
-        .map(|index| operations.passengers[index * total / MAX_RENDERED_PASSENGERS].clone())
+        .map(|index| {
+            passenger_snapshot(&operations.passengers[index * total / MAX_RENDERED_PASSENGERS])
+        })
         .collect()
 }
 

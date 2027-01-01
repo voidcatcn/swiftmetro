@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -10,7 +13,7 @@ use crate::infrastructure::{
 };
 use crate::operations::{
     passengers_for_snapshot, step_operations, LineMutationOutcome, OperationError, OperationsState,
-    Passenger, ServicePlan, Train, TrainComposition, TransitLine,
+    PassengerSnapshot, ServicePlan, TrainComposition, TransitLine,
 };
 use crate::world::{estimate_settlement_population, World};
 
@@ -266,8 +269,37 @@ pub struct SurveySummary {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TrainSnapshot {
+    pub line_id: u32,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicGameSnapshot {
+    pub static_signature: String,
+    pub money: f64,
+    pub goal: GoalSnapshot,
+    pub time_ms: u64,
+    pub game_hour: u32,
+    pub game_day: u64,
+    pub game_month: u64,
+    pub survey: SurveySummary,
+    pub finance: MonthlyFinanceSnapshot,
+    pub stats: GameStats,
+    pub trains: Vec<TrainSnapshot>,
+    pub passengers: Vec<PassengerSnapshot>,
+    pub revision: u64,
+    pub last_event: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GameSnapshot {
     pub version: u32,
+    pub static_signature: String,
     pub seed: u64,
     pub map_key: String,
     pub map_label: String,
@@ -292,8 +324,8 @@ pub struct GameSnapshot {
     pub track_nodes: Vec<TrackNode>,
     pub track_edges: Vec<TrackEdge>,
     pub lines: Vec<TransitLine>,
-    pub trains: Vec<Train>,
-    pub passengers: Vec<Passenger>,
+    pub trains: Vec<TrainSnapshot>,
+    pub passengers: Vec<PassengerSnapshot>,
     pub revision: u64,
     pub last_event: Option<String>,
 }
@@ -377,7 +409,108 @@ impl GameState {
         })
     }
 
-    pub fn snapshot(&self) -> GameSnapshot {
+    fn static_snapshot_signature(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.seed.hash(&mut hasher);
+        self.map_key.hash(&mut hasher);
+        if let Some(settlement) = &self.settlement {
+            settlement.site_id.hash(&mut hasher);
+            settlement.x_m.to_bits().hash(&mut hasher);
+            settlement.y_m.to_bits().hash(&mut hasher);
+            settlement.label.hash(&mut hasher);
+        }
+        self.city.buildings.len().hash(&mut hasher);
+        for building in &self.city.buildings {
+            building.id.hash(&mut hasher);
+            building_kind_code(building.kind).hash(&mut hasher);
+            building.level.hash(&mut hasher);
+            building.residents.hash(&mut hasher);
+            building.jobs.hash(&mut hasher);
+        }
+        self.infrastructure.nodes.len().hash(&mut hasher);
+        for node in &self.infrastructure.nodes {
+            node.id.hash(&mut hasher);
+            node.x_m.to_bits().hash(&mut hasher);
+            node.y_m.to_bits().hash(&mut hasher);
+            node.station_id.hash(&mut hasher);
+        }
+        self.infrastructure.edges.len().hash(&mut hasher);
+        for edge in &self.infrastructure.edges {
+            edge.id.hash(&mut hasher);
+            edge.from_node_id.hash(&mut hasher);
+            edge.to_node_id.hash(&mut hasher);
+            structure_mode_code(edge.resolved_mode).hash(&mut hasher);
+            edge.control1.x.to_bits().hash(&mut hasher);
+            edge.control1.y.to_bits().hash(&mut hasher);
+            edge.control2.x.to_bits().hash(&mut hasher);
+            edge.control2.y.to_bits().hash(&mut hasher);
+            edge.piers.len().hash(&mut hasher);
+            for pier in &edge.piers {
+                pier.x.to_bits().hash(&mut hasher);
+                pier.y.to_bits().hash(&mut hasher);
+            }
+        }
+        self.infrastructure.stations.len().hash(&mut hasher);
+        for station in &self.infrastructure.stations {
+            station.id.hash(&mut hasher);
+            station.node_id.hash(&mut hasher);
+            station.name.hash(&mut hasher);
+            station_form_code(station.form).hash(&mut hasher);
+            station.template_id.hash(&mut hasher);
+            station.platform_length_cars.hash(&mut hasher);
+            station.line_capacity.hash(&mut hasher);
+            station.total_tracks.hash(&mut hasher);
+            station.terminal.hash(&mut hasher);
+            for group in &station.platform_groups {
+                group.id.hash(&mut hasher);
+                group.kind.hash(&mut hasher);
+                group.level.hash(&mut hasher);
+                group.tracks.hash(&mut hasher);
+            }
+            for assignment in &station.assigned_lines {
+                assignment.line_id.hash(&mut hasher);
+                assignment.track.hash(&mut hasher);
+            }
+        }
+        self.operations.lines.len().hash(&mut hasher);
+        for line in &self.operations.lines {
+            line.id.hash(&mut hasher);
+            line.name.hash(&mut hasher);
+            line.color.hash(&mut hasher);
+            line.valid.hash(&mut hasher);
+            line.closed_loop.hash(&mut hasher);
+            line.train_count.hash(&mut hasher);
+            line.headway_s.to_bits().hash(&mut hasher);
+            line.error.hash(&mut hasher);
+            if let Some(composition) = line.train_composition {
+                composition.cars.hash(&mut hasher);
+                match composition.train_type {
+                    crate::operations::TrainType::A => 0_u8,
+                    crate::operations::TrainType::B => 1_u8,
+                }
+                .hash(&mut hasher);
+            }
+            for waypoint in &line.waypoints {
+                waypoint.node_id.hash(&mut hasher);
+                waypoint.station_id.hash(&mut hasher);
+            }
+            line.route_nodes.hash(&mut hasher);
+            line.route_edges.hash(&mut hasher);
+            line.stop_station_ids.hash(&mut hasher);
+            line.stop_route_indices.hash(&mut hasher);
+        }
+        self.world.candidates.len().hash(&mut hasher);
+        for candidate in &self.world.candidates {
+            candidate.id.hash(&mut hasher);
+            candidate.x_m.to_bits().hash(&mut hasher);
+            candidate.y_m.to_bits().hash(&mut hasher);
+            candidate.score.to_bits().hash(&mut hasher);
+            candidate.label.hash(&mut hasher);
+        }
+        format!("{:016x}", hasher.finish())
+    }
+
+    pub fn dynamic_snapshot(&self) -> DynamicGameSnapshot {
         let goal = self.goal_snapshot();
         let surveyed_cells = self.world.surveyed_cells();
         let total_cells = self.world.len();
@@ -387,8 +520,48 @@ impl GameState {
         let monthly_maintenance = self.monthly_maintenance();
         let monthly_subsidy = self.config.economy.monthly_subsidy;
         let monthly_net = self.month_fare_revenue + monthly_subsidy - monthly_maintenance;
+        DynamicGameSnapshot {
+            static_signature: self.static_snapshot_signature(),
+            money: self.money,
+            goal,
+            time_ms: self.elapsed_ms,
+            game_hour,
+            game_day,
+            game_month: game_day / GAME_MONTH_DAYS,
+            survey: SurveySummary {
+                surveyed_cells,
+                total_cells,
+                coverage: surveyed_cells as f64 / total_cells.max(1) as f64,
+            },
+            finance: MonthlyFinanceSnapshot {
+                fare_revenue: self.month_fare_revenue,
+                subsidy: monthly_subsidy,
+                maintenance: monthly_maintenance,
+                net: monthly_net,
+            },
+            stats: self.stats.clone(),
+            trains: self
+                .operations
+                .trains
+                .iter()
+                .map(|train| TrainSnapshot {
+                    line_id: train.line_id,
+                    x_m: train.x_m,
+                    y_m: train.y_m,
+                    blocked: train.blocked,
+                })
+                .collect(),
+            passengers: passengers_for_snapshot(&self.operations),
+            revision: self.revision,
+            last_event: self.last_event.clone(),
+        }
+    }
+
+    pub fn snapshot(&self) -> GameSnapshot {
+        let dynamic = self.dynamic_snapshot();
         GameSnapshot {
-            version: 3,
+            version: 4,
+            static_signature: dynamic.static_signature,
             seed: self.seed,
             map_key: self.map_key.clone(),
             map_label: self.map_preset.label.clone(),
@@ -397,12 +570,12 @@ impl GameState {
             cell_meters: self.map_preset.cell_meters,
             budget_mode: self.budget_mode,
             funds_unlimited: self.budget_mode == BudgetMode::Unlimited,
-            money: self.money,
-            goal,
-            time_ms: self.elapsed_ms,
-            game_hour,
-            game_day,
-            game_month: game_day / GAME_MONTH_DAYS,
+            money: dynamic.money,
+            goal: dynamic.goal,
+            time_ms: dynamic.time_ms,
+            game_hour: dynamic.game_hour,
+            game_day: dynamic.game_day,
+            game_month: dynamic.game_month,
             settlement: self.settlement.clone(),
             candidates: self
                 .world
@@ -417,32 +590,27 @@ impl GameState {
                     label: candidate.label.clone(),
                 })
                 .collect(),
-            survey: SurveySummary {
-                surveyed_cells,
-                total_cells,
-                coverage: surveyed_cells as f64 / total_cells.max(1) as f64,
-            },
-            finance: MonthlyFinanceSnapshot {
-                fare_revenue: self.month_fare_revenue,
-                subsidy: monthly_subsidy,
-                maintenance: monthly_maintenance,
-                net: monthly_net,
-            },
-            stats: self.stats.clone(),
+            survey: dynamic.survey,
+            finance: dynamic.finance,
+            stats: dynamic.stats,
             buildings: self.city.buildings.clone(),
             stations: self.infrastructure.stations.clone(),
             track_nodes: self.infrastructure.nodes.clone(),
             track_edges: self.infrastructure.edges.clone(),
             lines: self.operations.lines.clone(),
-            trains: self.operations.trains.clone(),
-            passengers: passengers_for_snapshot(&self.operations),
-            revision: self.revision,
-            last_event: self.last_event.clone(),
+            trains: dynamic.trains,
+            passengers: dynamic.passengers,
+            revision: dynamic.revision,
+            last_event: dynamic.last_event,
         }
     }
 
     pub fn snapshot_json(&self) -> String {
         serde_json::to_string(&self.snapshot()).expect("快照必须可序列化")
+    }
+
+    pub fn dynamic_snapshot_json(&self) -> String {
+        serde_json::to_string(&self.dynamic_snapshot()).expect("动态快照必须可序列化")
     }
 
     pub fn settle(&mut self, site_id: u32) -> Result<String, GameError> {
@@ -1398,7 +1566,7 @@ impl GameState {
         self.month_completed_trips = self
             .month_completed_trips
             .saturating_add(report.completed_trips as u64);
-        self.sync_stats();
+        self.sync_dynamic_stats();
         if report.completed_trips > 0 || report.new_passengers > 0 {
             if report.completed_trips > 0 {
                 self.last_event = Some(format!(
@@ -1622,12 +1790,7 @@ impl GameState {
             .round()
     }
 
-    fn sync_stats(&mut self) {
-        let summary: CitySummary = self.city.summary();
-        self.stats.population = summary.population;
-        self.stats.jobs = summary.jobs;
-        self.stats.buildings = summary.buildings;
-        self.stats.hospital_coverage = summary.hospital_coverage;
+    fn sync_dynamic_stats(&mut self) {
         self.stats.stations = self.infrastructure.stations.len() as u32;
         self.stats.track_edges = self.infrastructure.edges.len() as u32;
         self.stats.track_nodes = self.infrastructure.nodes.len() as u32;
@@ -1641,6 +1804,15 @@ impl GameState {
             0.0
         };
     }
+
+    fn sync_stats(&mut self) {
+        let summary: CitySummary = self.city.summary();
+        self.stats.population = summary.population;
+        self.stats.jobs = summary.jobs;
+        self.stats.buildings = summary.buildings;
+        self.stats.hospital_coverage = summary.hospital_coverage;
+        self.sync_dynamic_stats();
+    }
 }
 
 fn mode_label(mode: StructureMode) -> &'static str {
@@ -1649,6 +1821,32 @@ fn mode_label(mode: StructureMode) -> &'static str {
         StructureMode::Ground => "地面",
         StructureMode::Elevated => "高架/桥梁",
         StructureMode::Tunnel => "隧道",
+    }
+}
+
+fn building_kind_code(kind: crate::city::BuildingKind) -> u8 {
+    match kind {
+        crate::city::BuildingKind::Residential => 0,
+        crate::city::BuildingKind::Workplace => 1,
+        crate::city::BuildingKind::Mall => 2,
+        crate::city::BuildingKind::Hospital => 3,
+    }
+}
+
+fn station_form_code(form: StationForm) -> u8 {
+    match form {
+        StationForm::Ground => 0,
+        StationForm::Elevated => 1,
+        StationForm::Underground => 2,
+    }
+}
+
+fn structure_mode_code(mode: StructureMode) -> u8 {
+    match mode {
+        StructureMode::Auto => 0,
+        StructureMode::Ground => 1,
+        StructureMode::Elevated => 2,
+        StructureMode::Tunnel => 3,
     }
 }
 
@@ -2140,6 +2338,12 @@ mod tests {
         let snapshot = state.snapshot();
         assert!(snapshot.stats.active_passengers > 1_200);
         assert_eq!(snapshot.passengers.len(), 600);
+        let passenger_json = serde_json::to_value(&snapshot.passengers[0]).unwrap();
+        assert!(passenger_json.get("originBuildingId").is_none());
+        assert!(passenger_json
+            .get("state")
+            .and_then(|state| state.get("type"))
+            .is_some());
 
         state.remove_station(first.station_id).unwrap();
         assert!(state.infrastructure.station(first.station_id).is_none());
@@ -2149,6 +2353,32 @@ mod tests {
             .iter()
             .all(|edge| edge.from_node_id != first.node_id && edge.to_node_id != first.node_id));
         assert!(state.operations.trains.is_empty());
+    }
+
+    #[test]
+    fn dynamic_snapshot_is_compact_and_static_signature_tracks_city_changes() {
+        let mut state = GameState::new(77, "local", "budget", "sandbox").unwrap();
+        let candidate = state.world.candidates[0].clone();
+        state.settle(candidate.id).unwrap();
+        let dynamic = state.dynamic_snapshot();
+        let full = state.snapshot();
+        assert_eq!(full.version, 4);
+        assert_eq!(dynamic.static_signature, full.static_signature);
+        assert_eq!(dynamic.money, full.money);
+        assert_eq!(dynamic.stats.population, full.stats.population);
+        assert!(!state.city.buildings.is_empty());
+
+        let before = state.static_snapshot_signature();
+        state.money += 1.0;
+        assert_eq!(state.static_snapshot_signature(), before);
+        state.city.buildings[0].level = state.city.buildings[0].level.saturating_add(1);
+        assert_ne!(state.static_snapshot_signature(), before);
+
+        let dynamic_json = serde_json::to_value(state.dynamic_snapshot()).unwrap();
+        assert!(dynamic_json.get("buildings").is_none());
+        assert!(dynamic_json.get("stations").is_none());
+        assert!(dynamic_json.get("trains").is_some());
+        assert!(dynamic_json.get("passengers").is_some());
     }
 
     #[test]

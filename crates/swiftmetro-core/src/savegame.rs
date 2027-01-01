@@ -130,6 +130,7 @@ impl From<LegacyWorld> for World {
             surveyed: world.surveyed,
             candidates: world.candidates.into_iter().map(Into::into).collect(),
             settled_site: world.settled_site,
+            surveyed_count: 0,
         }
     }
 }
@@ -198,6 +199,7 @@ fn finalize_state(mut state: GameState) -> Result<GameState, SaveError> {
     let live_config = GameConfig::load_embedded()
         .map_err(|error| SaveError::Decode(format!("无法读取当前经济规则：{error}")))?;
     state.config.economy = live_config.economy;
+    state.world.refresh_surveyed_count();
     state.operations.ensure_unique_line_colours();
     Ok(state)
 }

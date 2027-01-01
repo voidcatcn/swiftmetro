@@ -115,6 +115,49 @@ interface TransitLine {
 }
 
 interface Train {
+  lineId: number;
+  xM: number;
+  yM: number;
+  blocked: boolean;
+}
+
+interface PassengerStateView {
+  type: string;
+  station_id?: number;
+  train_id?: number;
+}
+
+interface Passenger {
+  id: number;
+  xM: number;
+  yM: number;
+  state: PassengerStateView;
+}
+
+interface LineWaypoint {
+  nodeId: number;
+  stationId: number | null;
+}
+
+interface TransitLine {
+  id: number;
+  name: string;
+  color: string;
+  waypoints: LineWaypoint[];
+  closedLoop: boolean;
+  routeNodes: number[];
+  routeEdges: number[];
+  stopStationIds: number[];
+  stopRouteIndices: number[];
+  routeLengthM: number;
+  trainComposition: TrainComposition | null;
+  trainCount: number;
+  headwayS: number;
+  valid: boolean;
+  error: string | null;
+}
+
+interface Train {
   id: number;
   lineId: number;
   composition: TrainComposition;
@@ -201,6 +244,7 @@ interface ObjectiveProgress {
 
 interface GameSnapshot {
   version: number;
+  staticSignature: string;
   seed: number;
   mapKey: MapKey;
   mapLabel: string;
@@ -223,6 +267,7 @@ interface GameSnapshot {
   settlement: SettlementState | null;
   candidates: SiteCandidate[];
   survey: { surveyedCells: number; totalCells: number; coverage: number };
+  finance: { fareRevenue: number; subsidy: number; maintenance: number; net: number };
   stats: {
     population: number;
     jobs: number;
@@ -242,6 +287,23 @@ interface GameSnapshot {
   trackNodes: TrackNode[];
   trackEdges: TrackEdge[];
   lines: TransitLine[];
+  trains: Train[];
+  passengers: Passenger[];
+  revision: number;
+  lastEvent: string | null;
+}
+
+interface DynamicGameSnapshot {
+  staticSignature: string;
+  money: number;
+  goal: GameSnapshot["goal"];
+  timeMs: number;
+  gameHour: number;
+  gameDay: number;
+  gameMonth: number;
+  survey: GameSnapshot["survey"];
+  finance: GameSnapshot["finance"];
+  stats: GameSnapshot["stats"];
   trains: Train[];
   passengers: Passenger[];
   revision: number;
@@ -542,6 +604,7 @@ let renderRequested = true;
 const waitingCountLabels = new Map<number, Text>();
 const AUTOSAVE_INTERVAL_MS = 30_000;
 const SNAPSHOT_INTERVAL_ACTIVE_MS = 50;
+const SNAPSHOT_INTERVAL_CROWDED_MS = 80;
 const SNAPSHOT_INTERVAL_IDLE_MS = 120;
 const TRACK_ANGLE_HANDLE_RADIUS = 540;
 
@@ -563,11 +626,40 @@ function updateHud(): void {
   surveyRadiusLabel.textContent = `${surveyRadiusM} m`;
 }
 
+function applyDynamicSnapshot(dynamic: DynamicGameSnapshot): void {
+  if (!snapshot) {
+    return;
+  }
+  snapshot.staticSignature = dynamic.staticSignature;
+  snapshot.money = dynamic.money;
+  snapshot.goal = dynamic.goal;
+  snapshot.timeMs = dynamic.timeMs;
+  snapshot.gameHour = dynamic.gameHour;
+  snapshot.gameDay = dynamic.gameDay;
+  snapshot.gameMonth = dynamic.gameMonth;
+  snapshot.survey = dynamic.survey;
+  snapshot.finance = dynamic.finance;
+  snapshot.stats = dynamic.stats;
+  snapshot.trains = dynamic.trains;
+  snapshot.passengers = dynamic.passengers;
+  snapshot.revision = dynamic.revision;
+  snapshot.lastEvent = dynamic.lastEvent;
+}
+
 function refreshSnapshot(force = false): void {
   if (!game) {
     return;
   }
-  snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+  if (force || !snapshot) {
+    snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+  } else {
+    const dynamic = JSON.parse(game.dynamic_snapshot_json()) as DynamicGameSnapshot;
+    if (dynamic.staticSignature !== snapshot.staticSignature) {
+      snapshot = JSON.parse(game.snapshot_json()) as GameSnapshot;
+    } else {
+      applyDynamicSnapshot(dynamic);
+    }
+  }
   if (
     snapshot.goal.objectives.length > 0 &&
     snapshot.goal.completed &&
@@ -905,122 +997,11 @@ function colorNumber(hex: string): number {
   return Number.isFinite(parsed) ? parsed : 0xe2553f;
 }
 
-function mixOverlayNumber(hash: number, value: number): number {
-  hash ^= Math.round(value) | 0;
-  return Math.imul(hash, 16777619);
-}
-
-function mixOverlayString(hash: number, value: string): number {
-  let next = hash;
-  for (let index = 0; index < value.length; index += 1) {
-    next = mixOverlayNumber(next, value.charCodeAt(index));
-  }
-  return mixOverlayNumber(next, value.length);
-}
-
-function staticOverlaySignatureFor(current: GameSnapshot): string {
-  let hash = 2166136261;
-  hash = mixOverlayString(hash, current.mapKey);
-  hash = mixOverlayNumber(hash, current.seed);
-  hash = mixOverlayNumber(hash, current.widthMeters * 100);
-  hash = mixOverlayNumber(hash, current.gridSize);
-  hash = mixOverlayNumber(hash, activeTool === "track" ? 1 : 0);
-  if (current.settlement) {
-    hash = mixOverlayNumber(hash, current.settlement.siteId);
-    hash = mixOverlayNumber(hash, current.settlement.xM * 100);
-    hash = mixOverlayNumber(hash, current.settlement.yM * 100);
-    hash = mixOverlayString(hash, current.settlement.label);
-  } else {
-    hash = mixOverlayNumber(hash, -1);
-    for (const candidate of current.candidates) {
-      hash = mixOverlayNumber(hash, candidate.id);
-      hash = mixOverlayNumber(hash, candidate.xM * 100);
-      hash = mixOverlayNumber(hash, candidate.yM * 100);
-      hash = mixOverlayString(hash, candidate.label);
-    }
-  }
-  for (const building of current.buildings) {
-    hash = mixOverlayNumber(hash, building.id);
-    hash = mixOverlayString(hash, building.kind);
-    hash = mixOverlayNumber(hash, building.level);
-    hash = mixOverlayNumber(hash, building.xM * 100);
-    hash = mixOverlayNumber(hash, building.yM * 100);
-    hash = mixOverlayNumber(hash, building.residents);
-    hash = mixOverlayNumber(hash, building.jobs);
-  }
-  for (const node of current.trackNodes) {
-    hash = mixOverlayNumber(hash, node.id);
-    hash = mixOverlayNumber(hash, node.xM * 100);
-    hash = mixOverlayNumber(hash, node.yM * 100);
-    hash = mixOverlayNumber(hash, node.stationId ?? -1);
-  }
-  for (const edge of current.trackEdges) {
-    hash = mixOverlayNumber(hash, edge.id);
-    hash = mixOverlayString(hash, edge.resolvedMode);
-    hash = mixOverlayNumber(hash, edge.fromNodeId);
-    hash = mixOverlayNumber(hash, edge.toNodeId);
-    hash = mixOverlayNumber(hash, edge.control1.x * 100);
-    hash = mixOverlayNumber(hash, edge.control1.y * 100);
-    hash = mixOverlayNumber(hash, edge.control2.x * 100);
-    hash = mixOverlayNumber(hash, edge.control2.y * 100);
-    for (const pier of edge.piers) {
-      hash = mixOverlayNumber(hash, pier.x * 100);
-      hash = mixOverlayNumber(hash, pier.y * 100);
-    }
-  }
-  for (const station of current.stations) {
-    hash = mixOverlayNumber(hash, station.id);
-    hash = mixOverlayNumber(hash, station.nodeId);
-    hash = mixOverlayString(hash, station.name);
-    hash = mixOverlayString(hash, station.form);
-    hash = mixOverlayNumber(hash, station.platformLengthCars);
-    hash = mixOverlayNumber(hash, station.lineCapacity);
-    hash = mixOverlayNumber(hash, station.totalTracks);
-    hash = mixOverlayNumber(hash, station.terminal ? 1 : 0);
-    for (const group of station.platformGroups) {
-      hash = mixOverlayNumber(hash, group.id);
-      hash = mixOverlayString(hash, group.kind);
-      hash = mixOverlayNumber(hash, group.level);
-      for (const track of group.tracks) {
-        hash = mixOverlayNumber(hash, track);
-      }
-    }
-    for (const assignment of station.assignedLines) {
-      hash = mixOverlayNumber(hash, assignment.lineId);
-      hash = mixOverlayNumber(hash, assignment.track);
-    }
-  }
-  for (const line of current.lines) {
-    hash = mixOverlayNumber(hash, line.id);
-    hash = mixOverlayString(hash, line.name);
-    hash = mixOverlayString(hash, line.color);
-    hash = mixOverlayNumber(hash, line.valid ? 1 : 0);
-    hash = mixOverlayNumber(hash, line.closedLoop ? 1 : 0);
-    hash = mixOverlayNumber(hash, line.trainCount);
-    hash = mixOverlayNumber(hash, line.headwayS * 100);
-    hash = mixOverlayString(hash, line.error ?? "");
-    for (const waypoint of line.waypoints) {
-      hash = mixOverlayNumber(hash, waypoint.nodeId);
-      hash = mixOverlayNumber(hash, waypoint.stationId ?? -1);
-    }
-    for (const id of line.routeNodes) {
-      hash = mixOverlayNumber(hash, id);
-    }
-    for (const id of line.routeEdges) {
-      hash = mixOverlayNumber(hash, id);
-    }
-    for (const id of line.stopStationIds) {
-      hash = mixOverlayNumber(hash, id);
-    }
-  }
-  return `${current.buildings.length}:${current.trackNodes.length}:${current.trackEdges.length}:${current.stations.length}:${current.lines.length}:${hash >>> 0}`;
-}
-
 function redrawStaticOverlay(force = false): boolean {
   if (!staticOverlayGraphics || !staticOverlayLabels || !snapshot) {
     return false;
   }
-  const signature = staticOverlaySignatureFor(snapshot);
+  const signature = snapshot.staticSignature;
   if (!force && signature === lastStaticOverlaySignature) {
     return false;
   }
@@ -1286,24 +1267,48 @@ function redrawDynamicOverlay(): void {
     }
   }
 
+  const lineColours = new Map<number, number>();
+  for (const line of snapshot.lines) {
+    lineColours.set(line.id, colorNumber(line.color));
+  }
+  const trainsByColour = new Map<number, Train[]>();
   for (const train of snapshot.trains) {
-    const line = snapshot.lines.find((candidate) => candidate.id === train.lineId);
-    const trainColour = line ? colorNumber(line.color) : 0x17252c;
+    const colour = lineColours.get(train.lineId) ?? 0x17252c;
+    const group = trainsByColour.get(colour);
+    if (group) {
+      group.push(train);
+    } else {
+      trainsByColour.set(colour, [train]);
+    }
+  }
+  for (const [colour, trains] of trainsByColour) {
+    for (const train of trains) {
+      dynamicOverlayGraphics.circle(train.xM, train.yM, 145);
+    }
     dynamicOverlayGraphics
-      .circle(train.xM, train.yM, 145)
-      .fill({ color: trainColour, alpha: 0.98 })
+      .fill({ color: colour, alpha: 0.98 })
       .stroke({ color: 0xffffff, width: 34, alpha: 0.96 });
-    dynamicOverlayGraphics
-      .circle(train.xM, train.yM, 70)
-      .fill({ color: 0xf8f4e9, alpha: 0.96 });
-    if (train.blocked) {
-      dynamicOverlayGraphics
-        .circle(train.xM, train.yM, 205)
-        .stroke({ color: 0xe2553f, width: 28, alpha: 0.88 });
+  }
+  if (snapshot.trains.length > 0) {
+    for (const train of snapshot.trains) {
+      dynamicOverlayGraphics.circle(train.xM, train.yM, 70);
+    }
+    dynamicOverlayGraphics.fill({ color: 0xf8f4e9, alpha: 0.96 });
+    let hasBlocked = false;
+    for (const train of snapshot.trains) {
+      if (!train.blocked) {
+        continue;
+      }
+      dynamicOverlayGraphics.circle(train.xM, train.yM, 205);
+      hasBlocked = true;
+    }
+    if (hasBlocked) {
+      dynamicOverlayGraphics.stroke({ color: 0xe2553f, width: 28, alpha: 0.88 });
     }
   }
 
   const waitingByStation = new Map<number, number>();
+  const movingPassengers: Passenger[] = [];
   const pedestrianStride = Math.max(1, Math.ceil(snapshot.passengers.length / 64));
   for (const passenger of snapshot.passengers) {
     if (passenger.state.type === "onTrain") {
@@ -1322,12 +1327,18 @@ function redrawDynamicOverlay(): void {
     if (passenger.id % pedestrianStride !== 0) {
       continue;
     }
+    movingPassengers.push(passenger);
+  }
+  if (movingPassengers.length > 0) {
+    for (const passenger of movingPassengers) {
+      dynamicOverlayGraphics.circle(passenger.xM, passenger.yM, 36);
+    }
     dynamicOverlayGraphics
-      .circle(passenger.xM, passenger.yM, 36)
       .fill({ color: 0xf8f4e9, alpha: 0.95 })
       .stroke({ color: 0x17252c, width: 14, alpha: 0.72 });
   }
   const activeWaitingLabels = new Set<number>();
+  let waitingDotCount = 0;
   for (const [stationId, count] of waitingByStation) {
     const station = stationById.get(stationId);
     if (!station) {
@@ -1336,14 +1347,12 @@ function redrawDynamicOverlay(): void {
     const visibleDots = Math.min(count, 8);
     for (let index = 0; index < visibleDots; index += 1) {
       const angle = (index / 8) * Math.PI * 2 - Math.PI / 2;
-      dynamicOverlayGraphics
-        .circle(
-          station.xM + Math.cos(angle) * 285,
-          station.yM + Math.sin(angle) * 285,
-          48,
-        )
-        .fill({ color: 0xf8f4e9, alpha: 0.96 })
-        .stroke({ color: 0x17252c, width: 18, alpha: 0.78 });
+      dynamicOverlayGraphics.circle(
+        station.xM + Math.cos(angle) * 285,
+        station.yM + Math.sin(angle) * 285,
+        48,
+      );
+      waitingDotCount += 1;
     }
     if (count > 8) {
       let label = waitingCountLabels.get(stationId);
@@ -1368,6 +1377,11 @@ function redrawDynamicOverlay(): void {
       label.visible = true;
       activeWaitingLabels.add(stationId);
     }
+  }
+  if (waitingDotCount > 0) {
+    dynamicOverlayGraphics
+      .fill({ color: 0xf8f4e9, alpha: 0.96 })
+      .stroke({ color: 0x17252c, width: 18, alpha: 0.78 });
   }
   for (const [stationId, label] of waitingCountLabels) {
     if (!activeWaitingLabels.has(stationId)) {
@@ -1584,7 +1598,7 @@ function setTool(tool: ToolMode): void {
     selectedEdgeId = null;
   }
   renderInfoPanels();
-  redrawOverlay();
+  redrawOverlay(true);
   if (tool === "survey") {
     updateSurveyQuoteCard();
   } else if (tool === "station" && (selectedStationId !== null || hoverWorld)) {
@@ -2658,8 +2672,11 @@ function animate(now: number): void {
       }
     }
     if (advanced) {
-      const snapshotInterval =
-        snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0
+      const crowded =
+        snapshot.stats.trains > 160 || snapshot.stats.activePassengers > 8_000;
+      const snapshotInterval = crowded
+        ? SNAPSHOT_INTERVAL_CROWDED_MS
+        : snapshot.stats.trains > 0 || snapshot.stats.activePassengers > 0
           ? SNAPSHOT_INTERVAL_ACTIVE_MS
           : SNAPSHOT_INTERVAL_IDLE_MS;
       if (now - lastSnapshotAt >= snapshotInterval) {

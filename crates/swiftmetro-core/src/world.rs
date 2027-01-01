@@ -85,6 +85,8 @@ pub struct World {
     pub surveyed: Vec<u8>,
     pub candidates: Vec<SiteCandidate>,
     pub settled_site: Option<u32>,
+    #[serde(skip)]
+    pub(crate) surveyed_count: usize,
 }
 
 impl World {
@@ -486,6 +488,7 @@ impl World {
             surveyed: vec![0; len],
             candidates: Vec::new(),
             settled_site: None,
+            surveyed_count: 0,
         };
         world.candidates = world.find_site_candidates(config);
         world
@@ -616,11 +619,16 @@ impl World {
                 revealed += 1;
             }
         }
+        self.surveyed_count += revealed as usize;
         Ok(revealed)
     }
 
     pub fn surveyed_cells(&self) -> usize {
-        self.surveyed.iter().filter(|&&value| value != 0).count()
+        self.surveyed_count
+    }
+
+    pub fn refresh_surveyed_count(&mut self) {
+        self.surveyed_count = self.surveyed.iter().filter(|&&value| value != 0).count();
     }
 
     fn cells_in_circle(&self, x_m: f64, y_m: f64, radius_m: f64) -> Vec<usize> {
@@ -1051,11 +1059,13 @@ mod tests {
         let config = GameConfig::load_embedded().unwrap();
         let preset = config.map_presets.get("local").unwrap();
         let mut world = World::generate(7, "local", preset, &config);
+        assert_eq!(world.surveyed_cells(), 0);
         let (first_cost, first_cells) = world.survey_quote(6400.0, 6400.0, 800.0, &config).unwrap();
         assert!(first_cost > 0.0);
         assert!(first_cells > 0);
         let revealed = world.survey_circle(6400.0, 6400.0, 800.0).unwrap();
         assert_eq!(revealed, first_cells);
+        assert_eq!(world.surveyed_cells(), revealed as usize);
         let (second_cost, second_cells) =
             world.survey_quote(6400.0, 6400.0, 800.0, &config).unwrap();
         assert_eq!(second_cost, 0.0);

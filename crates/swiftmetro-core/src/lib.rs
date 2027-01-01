@@ -15,16 +15,17 @@ pub use infrastructure::{
     StationPlanRequest, StructureMode, TrackEdge, TrackNode, TrackPlanRequest,
 };
 pub use state::{
-    BudgetMode, CandidateSnapshot, DemolitionOutcome, GameError, GameSnapshot, GameState,
-    GameStats, GoalSnapshot, ObjectiveProgress, SettlementState, StationOutcome, StationQuote,
-    SurveyOutcome, SurveyQuote, SurveySummary, TrackOutcome, TrackQuote, GAME_DAY_MS,
-    GAME_MONTH_DAYS,
+    BudgetMode, CandidateSnapshot, DemolitionOutcome, DynamicGameSnapshot, GameError, GameSnapshot,
+    GameState, GameStats, GoalSnapshot, ObjectiveProgress, SettlementState, StationOutcome,
+    StationQuote, SurveyOutcome, SurveyQuote, SurveySummary, TrackOutcome, TrackQuote,
+    TrainSnapshot, GAME_DAY_MS, GAME_MONTH_DAYS,
 };
 pub use world::{SiteCandidate, SurfaceKind, WaterKind, World};
 
 pub use operations::{
     LineMutationOutcome, OperationError, OperationReport, OperationsState, Passenger,
-    PassengerState, ServicePlan, Train, TrainComposition, TrainType, TransitLine, TripLeg,
+    PassengerSnapshot, PassengerState, PassengerStateSnapshot, ServicePlan, Train,
+    TrainComposition, TrainType, TransitLine, TripLeg,
 };
 
 pub use savegame::{decode_game, encode_game, SaveError, SAVE_FORMAT_VERSION};
