@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "swiftmetro-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "pretty_assertions",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "swiftmetro-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
